@@ -2,7 +2,7 @@
 
 What is new in every version of OrdoVM.
 
-## [0.1.0] - not released yet
+## [0.1.0] - 2026-12-29
 
 The first version for everybody. It runs on Windows 10 and 11.
 
