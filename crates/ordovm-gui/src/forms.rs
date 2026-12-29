@@ -147,8 +147,8 @@ impl App {
             .push(shared_folder(&form.folder, "/mnt/host", move |input| on(FormInput::Folder(input))))
             .push(ports_of(form));
         let words = match (form.complete, form.desktop) {
-                (true, true) => "Setting up Linux and its desktop… this takes about nine minutes.",
-                (true, false) => "Setting up Linux… this takes about two minutes.",
+                (true, true) => "Setting up Linux and its desktop… this takes some minutes, most of them for the download.",
+                (true, false) => "Setting up Linux… this takes a minute or two.",
                 (false, _) => "Preparing the disk…",
             };
         let doing = self.creating.as_ref().map(|_| words.to_string());
