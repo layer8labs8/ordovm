@@ -1740,6 +1740,16 @@ mod tests {
         std::fs::write(&snap_p, b"SNAP").unwrap();
         mgr.touch_started("alpha-1").unwrap();
         assert!(mgr.get("alpha-1").unwrap().last_started_unix_secs.is_some());
+        assert!(!mgr.vm_dir("alpha-1").join("vm.json.tmp").exists());
+
+        // Settings are changed on top of what is there now, and not while the VM runs.
+        mgr.change("alpha-1", |spec| spec.vcpus = 3).unwrap();
+        let running = mgr.lock("alpha-1").unwrap();
+        assert!(mgr.change("alpha-1", |spec| spec.vcpus = 4).unwrap_err().contains("running"));
+        drop(running);
+        assert!(mgr.change("nobody", |_| ()).unwrap_err().contains("not found"));
+        let now = mgr.get("alpha-1").unwrap();
+        assert!(now.vcpus == 3 && now.last_started_unix_secs.is_some());
 
         let cloned = mgr.clone_vm("alpha-1", "alpha-2", &mut |_, _| {}).unwrap();
         assert_eq!(cloned.name, "alpha-2");

@@ -421,7 +421,7 @@ impl App {
         };
         if let Some(vm) = &form.editing {
             // What else is in the file may have changed since the form was opened.
-            let saved = manager.get(&vm.name).and_then(|mut vm| {
+            let saved = manager.change(&vm.name, |vm| {
                 (vm.ram_mib, vm.vcpus) = (form.ram_mib as usize, form.vcpus);
                 vm.desktop = vm.desktop.map(|_| form.desktop_spec());
                 if form.drive.as_ref().is_some_and(|(_, keep)| !keep) {
@@ -429,7 +429,6 @@ impl App {
                 }
                 vm.share_folder(folder);
                 vm.net_sim.port_forwards = ports;
-                manager.save_spec(&vm)
             });
             match saved {
                 Ok(()) => {

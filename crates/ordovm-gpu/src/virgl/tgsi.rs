@@ -325,6 +325,10 @@ fn target(name: &str) -> Res<(&'static str, usize, bool)> {
 
 impl Shader {
     pub fn parse(text: &str) -> Res<Self> {
+        // Everything below takes a letter for a byte.
+        if !text.is_ascii() {
+            return Err("letters that no shader has".into());
+        }
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
         let stage = match lines.next() {
             Some("VERT") => Stage::Vertex,

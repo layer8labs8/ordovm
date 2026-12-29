@@ -83,7 +83,7 @@ mod tests {
         assert!(balloon.process_queue(INFLATE, &mut queue, &mem));
         assert_eq!(full(&mem).len(), 16);
         // Two pages, one and a half, and something that is not there.
-        report(1, &[(0x11000, 0x2000), (0x14000, 0x1800), (0xFFFF_F000, 0x1000), (u64::MAX - 5, u32::MAX)]);
+        report(1, &[(0x11000, 0x2000), (0x14000, 0x1800), (0xFFFF_F000, 0x1000), (u64::MAX - 5, 0x1000)]);
         assert!(balloon.process_queue(2, &mut queue, &mem));
         assert_eq!(full(&mem), [0x10, 0x13, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F]);
         assert_eq!(mem.read_u16(0x3002).unwrap(), 2);

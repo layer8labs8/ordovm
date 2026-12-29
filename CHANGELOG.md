@@ -2,6 +2,21 @@
 
 What is new in every version of OrdoVM.
 
+## [0.1.2] - 2026-12-30
+
+### Fixed
+- Apps can be installed in Android again: by dropping the file, with *Install app*, with the command and by AI agents.
+- A download no longer stops for good when the machine is busy for a moment.
+- Linux is shut down properly also when its agent does not answer. Before, it was switched off, and its disk had to be repaired
+  at the next start.
+- The settings of a Linux machine are not lost when the power fails while they are saved.
+- Settings that are changed in two places at once, or while a machine starts, no longer overwrite each other.
+- A machine that cannot be paused in time runs on.
+- An Android device that was suspended goes on also when the time of its start cannot be written down.
+
+### Changed
+- Stricter checks in many places. We recommend this update to everybody.
+
 ## [0.1.1] - 2026-12-29
 
 ### Changed

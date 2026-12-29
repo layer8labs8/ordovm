@@ -16,7 +16,7 @@ use ordovm_image::installed::{self, BootFiles};
 use ordovm_image::iso9660::IsoImage;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -591,10 +591,18 @@ impl VmManager {
 
     pub fn save_spec(&self, spec: &ManagedVmSpec) -> Result<(), String> {
         let cfg_path = self.vm_dir(&spec.name).join("vm.json");
-        let json = serde_json::to_string_pretty(spec)
-            .map_err(|e| format!("serialize vm.json failed: {e}"))?;
-        fs::write(&cfg_path, json).map_err(|e| format!("write vm.json failed: {e}"))?;
-        Ok(())
+        let json = serde_json::to_vec_pretty(spec).map_err(|e| format!("serialize vm.json failed: {e}"))?;
+        // Without its settings a VM cannot be started: the old ones stay until the new ones are
+        // on the disk, whatever happens meanwhile.
+        let new = cfg_path.with_extension("json.tmp");
+        let write = || {
+            let mut file = File::create(&new)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&new, &cfg_path)
+        };
+        write().map_err(|e: io::Error| format!("write vm.json failed: {e}"))
     }
 
     pub fn get(&self, name: &str) -> Result<ManagedVmSpec, String> {
@@ -603,6 +611,16 @@ impl VmManager {
         let raw = fs::read_to_string(&cfg_path)
             .map_err(|_| format!("VM '{name}' not found at {}", cfg_path.display()))?;
         serde_json::from_str(&raw).map_err(|e| format!("corrupt vm.json for '{name}': {e}"))
+    }
+
+    /// Change the settings of a VM that is off. They are read when nobody else can write them.
+    pub fn change(&self, name: &str, change: impl FnOnce(&mut ManagedVmSpec)) -> Result<(), String> {
+        // Without this VM there is nothing to lock.
+        self.get(name)?;
+        let _lock = self.lock(name)?;
+        let mut spec = self.get(name)?;
+        change(&mut spec);
+        self.save_spec(&spec)
     }
 
     pub fn touch_started(&self, name: &str) -> Result<(), String> {
@@ -715,18 +733,12 @@ impl VmManager {
 
     /// Let Linux find `folder` at `/mnt/host` from its next start on; `None`: nothing.
     pub fn share_folder(&self, name: &str, folder: Option<(PathBuf, bool)>) -> Result<(), String> {
-        let mut spec = self.get(name)?;
-        let _lock = self.lock(name)?;
-        spec.share_folder(folder);
-        self.save_spec(&spec)
+        self.change(name, |spec| spec.share_folder(folder))
     }
 
     /// The ports of this computer that lead to ports inside, from the next start on.
     pub fn set_ports(&self, name: &str, ports: Vec<PortForwardSpec>) -> Result<(), String> {
-        let mut spec = self.get(name)?;
-        let _lock = self.lock(name)?;
-        spec.net_sim.port_forwards = ports;
-        self.save_spec(&spec)
+        self.change(name, |spec| spec.net_sim.port_forwards = ports)
     }
 
     /// The size of the VM's own disk in bytes.

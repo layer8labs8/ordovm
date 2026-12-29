@@ -586,8 +586,12 @@ impl Renderer {
                 if w.u(1) >= STAGES as u32 {
                     return if w.u(0) == 0 { Ok(()) } else { Err(format!("shader stage {}", w.u(1))) };
                 }
-                sub.stages[w.u(1) as usize].shader = shader;
+                let fits = shader.as_ref().is_none_or(|s| s.code.stage as u32 == w.u(1));
+                sub.stages[w.u(1) as usize].shader = shader.filter(|_| fits);
                 sub.dirty |= dirty::PROGRAM;
+                if !fits {
+                    return Err(format!("a shader for another stage than {}", w.u(1)));
+                }
             }
             c_::SET_VIEWPORT => {
                 if w.u(0) == 0 {
@@ -622,11 +626,15 @@ impl Renderer {
                 sub.dirty |= dirty::VERTICES;
             }
             c_::SET_INDEX_BUFFER => {
-                sub.index_buffer = match w.u(0) {
-                    0 => None,
-                    handle => Some((self.find(c, handle)?, w.u(1), w.u(2))),
-                };
+                sub.index_buffer = None;
                 sub.dirty |= dirty::VERTICES;
+                if w.u(0) != 0 {
+                    let buffer = self.find(c, w.u(0))?;
+                    if !matches!(buffer.storage, Storage::Buffer(_)) {
+                        return Err("indices that are not in a buffer".into());
+                    }
+                    sub.index_buffer = Some((buffer, w.u(1), w.u(2)));
+                }
             }
             // Guests clear what stages have that are not on offer.
             c_::SET_CONSTANTS if w.u(0) >= STAGES as u32 && w.len() <= 2 => {}

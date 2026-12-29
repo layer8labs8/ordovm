@@ -143,13 +143,18 @@ impl VcpuRunner {
         self.shared.notify();
     }
 
-    /// Stop all vCPUs and the device poller and wait until every one of them is parked.
+    /// Stop all vCPUs and the device poller and wait until every one of them is parked. If that
+    /// fails, they go on as if nothing had happened.
     pub fn pause(&self) -> Result<(), String> {
-        self.shared.want_run.store(false, Ordering::Release);
+        self.pause_within(PAUSE_TIMEOUT)
+    }
+
+    fn pause_within(&self, timeout: Duration) -> Result<(), String> {
+        let was_running = self.shared.want_run.swap(false, Ordering::AcqRel);
         if self.threads.is_empty() {
             return Ok(());
         }
-        let deadline = Instant::now() + PAUSE_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut st = self.shared.state.lock().unwrap();
         loop {
             let pending: Vec<usize> = st
@@ -163,7 +168,11 @@ impl VcpuRunner {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(format!("vCPU threads {pending:?} did not pause within {PAUSE_TIMEOUT:?}"));
+                drop(st);
+                if was_running {
+                    self.resume();
+                }
+                return Err(format!("vCPU threads {pending:?} did not pause within {timeout:?}"));
             }
             // Cancellation may not be sticky on every backend, so keep re-issuing it.
             for &i in &pending {
@@ -327,4 +336,112 @@ fn poller_thread(idx: usize, bus: SharedDeviceBus, sh: Arc<Shared>) {
     let mut st = sh.state.lock().unwrap();
     st.parked[idx] = true;
     sh.cv.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ordovm_dev::bus::DeviceBus;
+    use ordovm_dev::ioapic::IoApic;
+    use ordovm_dev::uart16550::Uart16550;
+    use ordovm_hv::regs::{InterruptRequest, SpecialRegs, StandardRegs, SystemMsrs, VmCounters};
+    use ordovm_hv::IoHandler;
+    use ordovm_mem::GuestMemory;
+
+    struct Control;
+
+    impl VmControl for Control {
+        fn request_interrupt(&self, _: InterruptRequest) -> Result<(), HvError> {
+            Ok(())
+        }
+        fn cancel_vcpu(&self, _: u32) -> Result<(), HvError> {
+            Ok(())
+        }
+        fn query_counters(&self, _: u32) -> Result<VmCounters, HvError> {
+            unimplemented!()
+        }
+    }
+
+    /// A processor that does not come back while `stuck`.
+    struct Processor {
+        index: u32,
+        stuck: Arc<AtomicBool>,
+        steps: Arc<AtomicU64>,
+    }
+
+    impl VcpuBackend for Processor {
+        fn index(&self) -> u32 {
+            self.index
+        }
+        fn get_regs(&self) -> Result<StandardRegs, HvError> {
+            unimplemented!()
+        }
+        fn set_regs(&self, _: &StandardRegs) -> Result<(), HvError> {
+            unimplemented!()
+        }
+        fn get_sregs(&self) -> Result<SpecialRegs, HvError> {
+            unimplemented!()
+        }
+        fn set_sregs(&self, _: &SpecialRegs) -> Result<(), HvError> {
+            unimplemented!()
+        }
+        fn get_msrs(&self) -> Result<SystemMsrs, HvError> {
+            unimplemented!()
+        }
+        fn set_msrs(&self, _: &SystemMsrs) -> Result<(), HvError> {
+            unimplemented!()
+        }
+        fn get_lapic_state(&self) -> Result<Vec<u8>, HvError> {
+            unimplemented!()
+        }
+        fn set_lapic_state(&self, _: &[u8]) -> Result<(), HvError> {
+            unimplemented!()
+        }
+        fn get_xsave_state(&self) -> Result<Vec<u8>, HvError> {
+            unimplemented!()
+        }
+        fn set_xsave_state(&self, _: &[u8]) -> Result<(), HvError> {
+            unimplemented!()
+        }
+        fn run_once(&mut self, _: &mut dyn IoHandler) -> Result<VcpuExit, HvError> {
+            while self.stuck.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            self.steps.fetch_add(1, Ordering::Relaxed);
+            Ok(VcpuExit::Continue)
+        }
+    }
+
+    #[test]
+    fn a_machine_that_cannot_be_paused_runs_on() {
+        let mem = Arc::new(GuestMemory::with_mib(1).unwrap());
+        let bus = DeviceBus::new(mem, Arc::new(Mutex::new(Uart16550::new(None, false))), Arc::new(Mutex::new(IoApic::new(Arc::new(Control)))), Default::default());
+        let stuck = Arc::new(AtomicBool::new(false));
+        let steps: [Arc<AtomicU64>; 2] = Default::default();
+        let processor = |index: u32, stuck: &Arc<AtomicBool>| -> Box<dyn VcpuBackend> {
+            Box::new(Processor { index, stuck: stuck.clone(), steps: steps[index as usize].clone() })
+        };
+        let vcpus = vec![processor(0, &Default::default()), processor(1, &stuck)];
+        let mut runner = VcpuRunner::new(vcpus, Arc::new(Control), SharedDeviceBus::new(bus));
+        let runs = |index: usize| {
+            let before = steps[index].load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(100));
+            steps[index].load(Ordering::Relaxed) > before
+        };
+
+        runner.start();
+        assert!(runs(0) && runs(1));
+        stuck.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(runner.pause_within(Duration::from_millis(200)).is_err());
+        assert!(runner.is_running() && runs(0));
+        stuck.store(false, Ordering::Release);
+        assert!(runs(1));
+
+        // Paused twice, and it stays paused when it was.
+        runner.pause().unwrap();
+        runner.pause().unwrap();
+        assert!(!runner.is_running() && !runs(0) && !runs(1));
+    }
 }

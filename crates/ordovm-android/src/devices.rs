@@ -340,6 +340,16 @@ impl DeviceStore {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Change the settings of a device that is off. They are read when nobody else can write them.
+    pub fn change(&self, name: &str, change: impl FnOnce(&mut DeviceSpec)) -> Result<(), DeviceError> {
+        // Without this device there is nothing to lock.
+        self.get(name)?;
+        let _lock = self.lock(name)?;
+        let mut spec = self.get(name)?;
+        change(&mut spec);
+        self.save(&spec)
+    }
+
     /// Save changed settings of an existing device.
     pub fn save(&self, spec: &DeviceSpec) -> Result<(), DeviceError> {
         spec.validate()?;
@@ -477,10 +487,7 @@ impl DeviceStore {
 
     /// Let Android find `folder` in its storage from the next start on; `None`: nothing.
     pub fn share_folder(&self, name: &str, folder: Option<PcFolder>) -> Result<(), DeviceError> {
-        let mut spec = self.get(name)?;
-        let _lock = self.lock(name)?;
-        spec.pc_folder = folder;
-        self.save(&spec)
+        self.change(name, |spec| spec.pc_folder = folder)
     }
 
     /// The size of the device's disk in bytes.
@@ -672,8 +679,9 @@ pub fn boot_device(
     image_dir: &Path,
     guestd: Option<PathBuf>,
 ) -> Result<RunningDevice, DeviceError> {
-    let spec = store.get(name)?;
+    store.get(name)?;
     let lock = store.lock(name)?;
+    let spec = store.get(name)?;
     let entrypoint = ordovm_image::oci::PulledImage::open_config(image_dir)
         .and_then(|image| image.entrypoint())
         .map_err(|e| DeviceError::Invalid(format!("Android image {}: {e}", image_dir.display())))?;
@@ -685,10 +693,16 @@ pub fn boot_device(
     } else {
         None
     };
+    // The device runs by then, and what it had saved is gone: this is no reason to end it.
+    let note_start = || {
+        if let Err(e) = store.touch_started(name) {
+            tracing::warn!("cannot note when `{name}` was started: {e}");
+        }
+    };
     let suspended = store.suspend_path(name);
     if suspended.is_file() {
         let (vm, ready) = go_on(&opts, &suspended).map_err(DeviceError::Boot)?;
-        store.touch_started(name)?;
+        note_start();
         return Ok(RunningDevice { vm, ready, spec, lock, base_snapshot: None, restored_from_quickboot: false });
     }
 
@@ -699,7 +713,7 @@ pub fn boot_device(
         if snap_path.is_file() && key_path.is_file() {
             match try_quickboot(&opts, &snap_path, &key_path, key) {
                 Ok((vm, snap, ready)) => {
-                    store.touch_started(name)?;
+                    note_start();
                     return Ok(RunningDevice {
                         vm,
                         ready,
@@ -742,7 +756,7 @@ pub fn boot_device(
     } else {
         None
     };
-    store.touch_started(name)?;
+    note_start();
     Ok(RunningDevice {
         vm,
         ready,
@@ -879,7 +893,12 @@ mod tests {
         let held = store.lock("locked").unwrap();
         assert!(store.is_running("locked"));
         assert!(matches!(store.delete("locked"), Err(DeviceError::Running(_))));
+        assert!(matches!(store.change("locked", |spec| spec.vcpus = 2), Err(DeviceError::Running(_))));
+        store.touch_started("locked").unwrap();
         drop(held);
+        store.change("locked", |spec| spec.vcpus = 2).unwrap();
+        let now = store.get("locked").unwrap();
+        assert!(now.vcpus == 2 && now.last_started_unix_secs.is_some());
         assert!(!store.is_running("locked"));
         store.delete("locked").unwrap();
         let _ = fs::remove_dir_all(dir);

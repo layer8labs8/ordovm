@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::context::{Context, Data, Name, Object, Query, STAGES, Sub, Surface, Words, dirty};
 use super::formats::{Format, Numbers};
-use super::resource::{self, Buffer, Storage};
+use super::resource::{self, Buffer, Region, Storage};
 use super::tgsi::{MAX_BLOCKS, MAX_SAMPLERS, StreamLayout, Variant};
 use super::watch::Heaviest;
 use super::{Outcome, Renderer};
@@ -927,8 +927,15 @@ impl Renderer {
                 // SAFETY: both ranges are inside of their buffers.
                 unsafe { (self.gl.copy_buffer)(a.name, b.name, at as isize, target as isize, size as isize) };
             }
-            (Storage::Texture(a, _), Storage::Texture(b, _)) => {
-                // SAFETY: see `switch`; the driver refuses regions that do not exist.
+            (Storage::Texture(a, a_format), Storage::Texture(b, b_format)) => {
+                let (width, height, depth) = (w.u(10), w.u(11), w.u(12));
+                from.has(a_format, w.u(6), &Region { x: w.u(7), y: w.u(8), z: w.u(9), width, height, depth })?;
+                // The size is that of the source, and what is copied are whole blocks.
+                let there = |size: u32, block: u32, other: u32| if block == other { size } else { size.div_ceil(block) * other };
+                let width = there(width, a_format.block.0, b_format.block.0);
+                let height = there(height, a_format.block.1, b_format.block.1);
+                to.has(b_format, w.u(1), &Region { x: w.u(2), y: w.u(3), z: w.u(4), width, height, depth })?;
+                // SAFETY: see `switch`; both regions exist.
                 unsafe {
                     (self.gl.copy_image)(
                         a.name, a.target, i(6), i(7), i(8), i(9), b.name, b.target, i(1), i(2), i(3), i(4), i(10), i(11),

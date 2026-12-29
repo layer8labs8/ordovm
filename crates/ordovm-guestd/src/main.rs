@@ -1441,6 +1441,11 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_newer_agent_is_looked_for_in_the_shared_folder() {
+        assert_eq!(SHARE_GUESTD.strip_prefix(ordovm_proto::ANDROID_SHARE), Some("/bin/droidbox-guestd"));
+    }
+
     fn long_running_command() -> (&'static str, Vec<String>) {
         if cfg!(windows) {
             ("ping", vec!["-n".into(), "30".into(), "127.0.0.1".into()])

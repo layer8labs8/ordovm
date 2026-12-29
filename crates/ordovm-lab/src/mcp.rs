@@ -3,7 +3,7 @@
 //! Offers the tools of a single device (see `ordovm_ai::mcp`), each with an optional
 //! `device` argument, and tools to list, start and stop devices.
 
-use crate::{DeviceStatus, LabClient, LabError};
+use crate::{DeviceStatus, DeviceView, LabClient, LabError};
 use ordovm_ai::mcp::handle_mcp_request;
 use ordovm_ai::{AgentRuntime, DeferredRuntime};
 use serde_json::{Value, json};
@@ -65,19 +65,19 @@ impl<F: FnMut() -> Result<LabClient, LabError>> LabMcp<F> {
                 Ok(Answer::Text(serde_json::to_string_pretty(&view).unwrap_or_default()))
             }
             "lab_start" => {
-                let name = named()?;
+                let name = &listed(&client, named()?, true)?;
                 client.start(name)?;
                 let device = client.wait_running(name, START_TIMEOUT)?;
                 Ok(Answer::Text(format!("`{name}` runs (started in {} ms)", device.boot_ms.unwrap_or(0))))
             }
             "lab_stop" => {
-                let name = named()?;
+                let name = &listed(&client, named()?, true)?;
                 client.stop(name)?;
                 Ok(Answer::Text(format!("`{name}` stopped")))
             }
             _ => {
                 let name = match device {
-                    Some(name) => name.to_string(),
+                    Some(name) => listed(&client, name, false)?,
                     None => only_running(&client)?,
                 };
                 Ok(Answer::Response(handle_mcp_request(request, &mut client.runtime(&name)?)))
@@ -104,6 +104,21 @@ impl<F: FnMut() -> Result<LabClient, LabError>> LabMcp<F> {
 enum Answer {
     Text(String),
     Response(Option<Value>),
+}
+
+/// The device that a program asks for, if the lab has it. The tools for a running one are those
+/// of Android; Linux machines (`with_vms`) are only started and stopped.
+fn listed(client: &LabClient, name: &str, with_vms: bool) -> Result<String, LabError> {
+    let view = client.view()?;
+    let has = |list: &[DeviceView]| list.iter().any(|d| d.name == name);
+    if has(&view.devices) || with_vms && has(&view.vms) {
+        return Ok(name.into());
+    }
+    let shown = name.escape_debug();
+    Err(LabError::Device(match has(&view.vms) {
+        true => format!("`{shown}` is a Linux machine; this tool is for Android devices"),
+        false => format!("no device named `{shown}`; `lab_devices` lists them"),
+    }))
 }
 
 fn only_running(client: &LabClient) -> Result<String, LabError> {

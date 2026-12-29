@@ -890,9 +890,7 @@ impl NatEngine {
                     flow.guest_mac = src_mac;
                     flow.guest_next_seq = seq.wrapping_add(1);
                     flow.srv_acked_seq = ack;
-                    if window > 0 {
-                        flow.guest_rwnd = window;
-                    }
+                    flow.guest_rwnd = window;
                     flow.state = TcpState::Established;
                     flow.last_activity = Instant::now();
                     reply_ack = Some((flow.srv_next_seq, flow.guest_next_seq));
@@ -927,9 +925,8 @@ impl NatEngine {
 
         if let Some(flow) = s.tcp_flows.get_mut(&key) {
             flow.last_activity = Instant::now();
-            if window > 0 {
-                flow.guest_rwnd = window;
-            }
+            // 0 as well: the guest takes nothing until it says otherwise, and nothing is sent twice.
+            flow.guest_rwnd = window;
             if (flags & TCP_FLAG_ACK) != 0 {
                 // Advance acknowledged sequence if within window.
                 let diff = ack.wrapping_sub(flow.srv_acked_seq);

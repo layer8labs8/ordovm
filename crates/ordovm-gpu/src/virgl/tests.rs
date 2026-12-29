@@ -430,6 +430,13 @@ fn queries_count_and_a_restore_brings_everything_back() {
 }
 
 #[test]
+fn shaders_are_written_in_plain_letters() {
+    for wrong in ["VERT\nDCL IN[\u{fffd}]\n", "FRAG\nDCL IN[0]\n  0: MOV OUT[0], CONST[ADDR[0].\u{e9}+1]\n", "\u{e9}"] {
+        assert!(Shader::parse(wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
 fn shaders_of_all_kinds_compile() {
     let Some(bench) = Bench::new() else { return };
     let fragment = "FRAG
@@ -535,6 +542,62 @@ fn nonsense_does_no_harm() {
     bench.renderer.create_context(1);
     [SCREEN, VERTICES, DEPTH].iter().for_each(|id| bench.renderer.attach_resource(1, *id, true));
     bench.vertices(&LOW);
+    bench.run(&good);
+    assert_eq!(at(&bench.read(SCREEN), 5, 5), RED);
+}
+
+/// What does not fit together is refused, each for its own reason, and drawing goes on.
+#[test]
+fn what_does_not_fit_together_is_refused() {
+    let Some(mut bench) = Bench::new() else { return };
+    let refused = |bench: &mut Bench, why: &str, stream: &Stream| {
+        assert!(bench.renderer.submit(1, &stream.0));
+        let problems = bench.renderer.problems();
+        assert!(problems.len() == 1 && problems[0].0.contains(why), "{why}: {problems:?}");
+        bench.renderer.complaints.clear();
+    };
+
+    let copy = |to: [u32; 4], from: [u32; 4], size: [u32; 3]| {
+        let mut s = Stream::default();
+        s.add(command::COPY_REGION, 0, &[&[SCREEN][..], &to, &[PICTURE], &from, &size].concat());
+        s
+    };
+    let (start, all) = ([0; 4], [2, 2, 1]);
+    bench.run(&copy(start, start, all));
+    bench.run(&copy([0, WIDTH - 2, HEIGHT - 2, 0], start, all));
+    for (to, from, size) in [
+        (start, [1, 0, 0, 0], all),
+        ([1, 0, 0, 0], start, all),
+        (start, [0, 1, 0, 0], all),
+        (start, [0, 0, u32::MAX, 0], all),
+        (start, [0, 0, 0, 1], all),
+        ([0, WIDTH - 1, 0, 0], start, all),
+        ([0, 0, HEIGHT - 1, 0], start, all),
+        ([0, 0, 0, 1], start, all),
+        (start, start, [2, 3, 1]),
+        (start, start, [u32::MAX, 1, 1]),
+        (start, start, [2, 2, 2]),
+    ] {
+        refused(&mut bench, "outside of level", &copy(to, from, size));
+    }
+
+    for (id, bind) in [(20, 1 << 5), (21, 1 << 19)] {
+        let d = Description { target: 0, format: 64, bind, width: 64, height: 1, depth: 1, layers: 1, last_level: 1, samples: 0 };
+        assert!(!bench.renderer.create_resource(id, d));
+        assert!(!bench.renderer.create_resource(id, Description { last_level: u32::MAX, ..d }));
+    }
+    bench.renderer.complaints.clear();
+
+    bench.vertices(&LOW);
+    let mut good = setup();
+    good.shader(17, 1, PLAIN).clear(7, [0.0, 0.0, 1.0, 1.0], 1.0, 0).draw(0, 6, 4);
+    bench.run(&good);
+    let mut s = Stream::default();
+    refused(&mut bench, "not in a buffer", s.add(command::SET_INDEX_BUFFER, 0, &[PICTURE, 4, 0]));
+    let mut s = Stream::default();
+    refused(&mut bench, "no indices", s.add(command::DRAW, 0, &[0, 6, 4, 1, 1, 0, 0, 0, 0, 0, u32::MAX, 0]));
+    let mut s = Stream::default();
+    refused(&mut bench, "another stage", s.add(command::BIND_SHADER, 0, &[17, 0]));
     bench.run(&good);
     assert_eq!(at(&bench.read(SCREEN), 5, 5), RED);
 }

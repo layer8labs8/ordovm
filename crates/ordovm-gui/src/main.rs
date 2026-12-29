@@ -620,13 +620,10 @@ impl App {
                 self.reload();
             }
             Message::SetAiTesting(name, on) => {
-                if let Some(mut spec) = self.spec(&name).cloned() {
-                    spec.ai_testing = on;
-                    if let Err(e) = self.store.save(&spec) {
-                        self.notice = Some(e.to_string());
-                    }
-                    self.reload();
+                if let Err(e) = self.store.change(&name, |spec| spec.ai_testing = on) {
+                    self.notice = Some(e.to_string());
                 }
+                self.reload();
             }
             Message::CopyToken(token) => {
                 self.notice = Some("API bearer token copied to clipboard.".into());
@@ -1029,24 +1026,19 @@ impl App {
         };
 
         if let Some(orig_name) = form.editing.clone() {
-            let mut spec = match self.store.get(&orig_name) {
-                Ok(s) => s,
-                Err(e) => {
-                    form.error = Some(e.to_string());
-                    return;
-                }
-            };
-            spec.ram_mib = form.ram_mib as usize;
-            spec.vcpus = form.vcpus;
-            spec.width = form.screen.width;
-            spec.height = form.screen.height;
-            spec.dpi = form.screen.dpi;
-            spec.adb_port = adb_port;
-            spec.api_port = api_port;
-            spec.ai_testing = form.ai_testing;
-            spec.host_graphics = form.host_graphics;
-            spec.pc_folder = pc_folder;
-            if let Err(e) = self.store.save(&spec) {
+            let saved = self.store.change(&orig_name, |spec| {
+                spec.ram_mib = form.ram_mib as usize;
+                spec.vcpus = form.vcpus;
+                spec.width = form.screen.width;
+                spec.height = form.screen.height;
+                spec.dpi = form.screen.dpi;
+                spec.adb_port = adb_port;
+                spec.api_port = api_port;
+                spec.ai_testing = form.ai_testing;
+                spec.host_graphics = form.host_graphics;
+                spec.pc_folder = pc_folder;
+            });
+            if let Err(e) = saved {
                 form.error = Some(e.to_string());
                 return;
             }

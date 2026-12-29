@@ -559,9 +559,97 @@ mod tests {
         assert!(nat.stats().dropped_packets >= 1);
     }
 
+    const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
+
+    /// A TCP packet that a guest sends to a port of this computer.
+    fn tcp_from_guest(port: u16, seq: u32, ack: u32, flags: u8, window: u16, payload: &[u8]) -> Vec<u8> {
+        use crate::virtio::nat::{GATEWAY_IP, GATEWAY_MAC, ipv4_checksum, transport_checksum};
+        let (from, to) = ([10, 0, 2, 15], GATEWAY_IP);
+        let total = (40 + payload.len()) as u16;
+        let mut f = vec![0u8; 14 + total as usize];
+        f[0..6].copy_from_slice(&GATEWAY_MAC);
+        f[6..12].copy_from_slice(&GUEST_MAC);
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[14] = 0x45;
+        f[16..18].copy_from_slice(&total.to_be_bytes());
+        f[22] = 64;
+        f[23] = 6;
+        f[26..30].copy_from_slice(&from);
+        f[30..34].copy_from_slice(&to);
+        let ics = ipv4_checksum(&f[14..34]);
+        f[24..26].copy_from_slice(&ics.to_be_bytes());
+        f[34..36].copy_from_slice(&40000u16.to_be_bytes());
+        f[36..38].copy_from_slice(&port.to_be_bytes());
+        f[38..42].copy_from_slice(&seq.to_be_bytes());
+        f[42..46].copy_from_slice(&ack.to_be_bytes());
+        f[46] = 0x50;
+        f[47] = flags;
+        f[48..50].copy_from_slice(&window.to_be_bytes());
+        f[54..].copy_from_slice(payload);
+        let tcs = transport_checksum(from, to, 6, &f[34..]);
+        f[50..52].copy_from_slice(&tcs.to_be_bytes());
+        f
+    }
+
+    /// Poll until something comes, for a while: the first packet and what it carries.
+    fn next_tcp(nat: &crate::virtio::nat::NatEngine, wait: std::time::Duration) -> Option<(Vec<u8>, Vec<u8>)> {
+        let begin = std::time::Instant::now();
+        while begin.elapsed() < wait {
+            nat.poll_once();
+            if let Some(f) = nat.pop_rx_ready() {
+                let data = f[34 + usize::from(f[46] >> 4) * 4..].to_vec();
+                return Some((f, data));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[test]
+    fn a_guest_that_is_busy_gets_the_rest_of_a_download_later() {
+        use crate::virtio::nat::{NatEngine, NetSimConfig};
+        use std::io::Write;
+        use std::time::Duration;
+        const SIZE: usize = 300_000;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(&(0..SIZE).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        });
+        let nat = NatEngine::new(GUEST_MAC, NetSimConfig { allow_host_loopback: true, ..NetSimConfig::internet_default() }, None);
+        nat.handle_guest_tx(&tcp_from_guest(port, 1000, 0, 0x02, 65535, &[]));
+        let (answer, _) = next_tcp(&nat, Duration::from_secs(5)).expect("SYN-ACK");
+        let first = u32::from_be_bytes(answer[38..42].try_into().unwrap()).wrapping_add(1);
+        let say = |got: usize, window: u16| {
+            nat.handle_guest_tx(&tcp_from_guest(port, 1001, first.wrapping_add(got as u32), 0x10, window, &[]));
+        };
+
+        let mut got: Vec<u8> = Vec::new();
+        say(0, 8000);
+        while got.len() < SIZE {
+            // What comes is all there is room for; then the program in the guest does something else.
+            let mut room = 8000;
+            while room > 0 && got.len() < SIZE {
+                let (_, data) = next_tcp(&nat, Duration::from_secs(5)).expect("the next piece");
+                assert!(data.len() <= room, "{} bytes for a guest with room for {room}", data.len());
+                room -= data.len();
+                got.extend(data);
+            }
+            say(got.len(), 0);
+            if got.len() < 30_000 {
+                let early = next_tcp(&nat, Duration::from_millis(100)).map(|(_, data)| data.len());
+                assert!(got.len() == SIZE || early.is_none(), "{early:?} bytes for a guest without room");
+            }
+            say(got.len(), 8000);
+        }
+        assert!(got.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+        server.join().unwrap();
+    }
+
     #[test]
     fn nat_tcp_proxy_connects_to_local_tcp_echo_server_and_transfers_data() {
-        use crate::virtio::nat::{GATEWAY_IP, GATEWAY_MAC, NatEngine, NetSimConfig, ipv4_checksum, transport_checksum};
+        use crate::virtio::nat::{NatEngine, NetSimConfig};
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -577,37 +665,10 @@ mod tests {
             }
         });
 
-        let gmac = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
-        let gip = [10, 0, 2, 15];
-        let dip = GATEWAY_IP; // host loopback via the opt-in SLIRP alias
-        let nat = NatEngine::new(gmac, NetSimConfig { allow_host_loopback: true, ..NetSimConfig::internet_default() }, None);
+        // Host loopback via the opt-in SLIRP alias.
+        let nat = NatEngine::new(GUEST_MAC, NetSimConfig { allow_host_loopback: true, ..NetSimConfig::internet_default() }, None);
 
-        let build_tcp = |seq: u32, ack: u32, flags: u8, payload: &[u8]| -> Vec<u8> {
-            let total = (40 + payload.len()) as u16;
-            let mut f = vec![0u8; 14 + total as usize];
-            f[0..6].copy_from_slice(&GATEWAY_MAC);
-            f[6..12].copy_from_slice(&gmac);
-            f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-            f[14] = 0x45;
-            f[16..18].copy_from_slice(&total.to_be_bytes());
-            f[22] = 64;
-            f[23] = 6;
-            f[26..30].copy_from_slice(&gip);
-            f[30..34].copy_from_slice(&dip);
-            let ics = ipv4_checksum(&f[14..34]);
-            f[24..26].copy_from_slice(&ics.to_be_bytes());
-            f[34..36].copy_from_slice(&40000u16.to_be_bytes());
-            f[36..38].copy_from_slice(&port.to_be_bytes());
-            f[38..42].copy_from_slice(&seq.to_be_bytes());
-            f[42..46].copy_from_slice(&ack.to_be_bytes());
-            f[46] = 0x50;
-            f[47] = flags;
-            f[48..50].copy_from_slice(&65535u16.to_be_bytes());
-            f[54..].copy_from_slice(payload);
-            let tcs = transport_checksum(gip, dip, 6, &f[34..]);
-            f[50..52].copy_from_slice(&tcs.to_be_bytes());
-            f
-        };
+        let build_tcp = |seq: u32, ack: u32, flags: u8, payload: &[u8]| tcp_from_guest(port, seq, ack, flags, 65535, payload);
 
         // 1. SYN
         nat.handle_guest_tx(&build_tcp(1000, 0, 0x02, &[]));

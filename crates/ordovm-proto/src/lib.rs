@@ -7,6 +7,10 @@ use thiserror::Error;
 /// Frame magic bytes: ASCII "DBX1" in little-endian.
 pub const FRAME_MAGIC: [u8; 4] = *b"DBX1";
 
+/// Where Android finds the folder that the host shares with it. It is written on the disks of
+/// existing devices, so it keeps its first name.
+pub const ANDROID_SHARE: &str = "/mnt/droidbox";
+
 /// Maximum accepted RPC payload size (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 

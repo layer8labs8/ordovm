@@ -25,6 +25,13 @@ pub enum LabError {
     Api(#[from] AiError),
 }
 
+/// `name` as a part of an address, where nothing but the name of a device or VM belongs.
+fn plain(name: &str) -> Result<&str, LabError> {
+    let letters = crate::linux::vm_name(name).unwrap_or(name);
+    let fine = !letters.is_empty() && letters.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    fine.then_some(name).ok_or_else(|| LabError::Device(format!("`{}` is not a name of a device", name.escape_debug())))
+}
+
 /// Connection to a running lab.
 #[derive(Clone)]
 pub struct LabClient {
@@ -90,7 +97,7 @@ impl LabClient {
 
     pub fn device(&self, name: &str) -> Result<DeviceView, LabError> {
         // A service of an older version does not know this question.
-        if let Ok(view) = self.request("GET", &format!("/devices/{name}")) {
+        if let Ok(view) = self.request("GET", &format!("/devices/{}", plain(name)?)) {
             return serde_json::from_value(view).map_err(|e| LabError::Device(format!("unexpected answer: {e}")));
         }
         let view = self.view()?;
@@ -100,7 +107,7 @@ impl LabClient {
 
     /// Ask for a device to be started; returns before it has booted.
     pub fn start(&self, name: &str) -> Result<(), LabError> {
-        self.request("POST", &format!("/devices/{name}/start"))?;
+        self.request("POST", &format!("/devices/{}/start", plain(name)?))?;
         Ok(())
     }
 
@@ -127,43 +134,43 @@ impl LabClient {
 
     /// Stop a device; returns when it is gone.
     pub fn stop(&self, name: &str) -> Result<(), LabError> {
-        self.request("POST", &format!("/devices/{name}/stop"))?;
+        self.request("POST", &format!("/devices/{}/stop", plain(name)?))?;
         Ok(())
     }
 
     /// End a device so that its next start goes on where it is now; returns when it is gone.
     pub fn suspend(&self, name: &str) -> Result<(), LabError> {
-        self.request("POST", &format!("/devices/{name}/suspend"))?;
+        self.request("POST", &format!("/devices/{}/suspend", plain(name)?))?;
         Ok(())
     }
 
     /// Forget where a suspended device was; it starts anew.
     pub fn discard(&self, name: &str) -> Result<(), LabError> {
-        self.request("POST", &format!("/devices/{name}/discard"))?;
+        self.request("POST", &format!("/devices/{}/discard", plain(name)?))?;
         Ok(())
     }
 
     /// The restore points of a device.
     pub fn points(&self, name: &str) -> Result<PointList, LabError> {
-        let value = self.request("GET", &format!("/devices/{name}/points"))?;
+        let value = self.request("GET", &format!("/devices/{}/points", plain(name)?))?;
         serde_json::from_value(value).map_err(|e| LabError::Device(format!("unexpected answer: {e}")))
     }
 
     /// Make a restore point of a device, running or not.
     pub fn add_point(&self, name: &str, called: &str) -> Result<(), LabError> {
         let runtime = RemoteHttpRuntime::new(&self.host_port(), Some(self.info.token.clone()))?;
-        runtime.request("POST", &format!("/devices/{name}/points"), Some(&json!({ "name": called })))?;
+        runtime.request("POST", &format!("/devices/{}/points", plain(name)?), Some(&json!({ "name": called })))?;
         Ok(())
     }
 
     /// Make a device what it was at a restore point. If it was running then, it is started.
     pub fn go_back(&self, name: &str, point: u32) -> Result<(), LabError> {
-        self.request("POST", &format!("/devices/{name}/points/{point}/restore"))?;
+        self.request("POST", &format!("/devices/{}/points/{point}/restore", plain(name)?))?;
         Ok(())
     }
 
     pub fn remove_point(&self, name: &str, point: u32) -> Result<(), LabError> {
-        self.request("POST", &format!("/devices/{name}/points/{point}/delete"))?;
+        self.request("POST", &format!("/devices/{}/points/{point}/delete", plain(name)?))?;
         Ok(())
     }
 
@@ -175,28 +182,32 @@ impl LabClient {
 
     /// The agent API of a running device.
     pub fn runtime(&self, name: &str) -> Result<RemoteHttpRuntime, LabError> {
-        Ok(RemoteHttpRuntime::new(&self.host_port(), Some(self.info.token.clone()))?.with_instance(name))
+        self.instance(plain(name)?.into())
     }
 
     /// Like [`Self::runtime`] for a person at the screen: not recorded as agent activity.
     pub fn user_runtime(&self, name: &str) -> Result<RemoteHttpRuntime, LabError> {
-        self.runtime(&format!("{name}/user"))
+        self.instance(format!("{}/user", plain(name)?))
+    }
+
+    fn instance(&self, address: String) -> Result<RemoteHttpRuntime, LabError> {
+        Ok(RemoteHttpRuntime::new(&self.host_port(), Some(self.info.token.clone()))?.with_instance(address))
     }
 
     /// Recent agent calls on a device, oldest first.
     pub fn activity(&self, name: &str) -> Result<Vec<ActivityEntry>, LabError> {
-        let mut value = self.request("POST", &format!("/instances/{name}/activity"))?;
+        let mut value = self.request("POST", &format!("/instances/{}/activity", plain(name)?))?;
         serde_json::from_value(value.get_mut("entries").map(Value::take).unwrap_or(json!([])))
             .map_err(|e| LabError::Device(format!("unexpected answer: {e}")))
     }
 
     pub fn watch(&self, name: &str) -> io::Result<Watch> {
-        Watch::connect(&self.host_port(), &self.info.token, name)
+        Watch::connect(&self.host_port(), &self.info.token, plain(name).map_err(io::Error::other)?)
     }
 
     /// The text console of a Linux VM, beginning with everything it has printed so far.
     pub fn console(&self, key: &str) -> io::Result<(ConsoleReader, ConsoleWriter)> {
-        crate::linux::connect(&self.host_port(), &self.info.token, key)
+        crate::linux::connect(&self.host_port(), &self.info.token, plain(key).map_err(io::Error::other)?)
     }
 }
 

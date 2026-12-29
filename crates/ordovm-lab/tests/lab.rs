@@ -338,6 +338,32 @@ fn one_mcp_server_drives_every_device() {
 }
 
 #[test]
+fn programs_reach_devices_only_by_their_names() {
+    let lab = TestLab::new("names", &["one"], None);
+    let vms = VmManager::new(lab.dir.join("vms")).unwrap();
+    vms.create("box", 1, 256, "kernel".into(), None, String::new(), 0, DiskMode::Persistent, Vec::new(), Default::default()).unwrap();
+    lab.client.add_point("one", "kept").unwrap();
+    let dir = lab.dir.clone();
+    let mut mcp = LabMcp::new(move || LabClient::connect(Path::new(&dir)));
+    let points = || lab.client.points("one").unwrap().points.len();
+    assert_eq!(points(), 1);
+    for name in ["one/points/1/delete?", "one/points/1", "one/user", "one?", "one#", "../lab", "", " one", "vm:", "vm:vm:box", "nobody"] {
+        for tool in ["lab_start", "lab_stop", "android_shell"] {
+            let (ok, text) = call(&mut mcp, tool, json!({ "device": name, "command": "x" }));
+            assert!(!ok, "{tool} {name}: {text}");
+        }
+        assert!(lab.client.start(name).is_err() && lab.client.stop(name).is_err(), "{name}");
+    }
+    assert_eq!(points(), 1);
+
+    // Linux is started and stopped, but the tools of Android do not work inside.
+    assert!(call(&mut mcp, "lab_start", json!({ "device": "vm:box" })).0);
+    let (ok, text) = call(&mut mcp, "android_shell", json!({ "device": "vm:box", "command": "x" }));
+    assert!(!ok && text.contains("Linux machine"), "{text}");
+    assert!(call(&mut mcp, "lab_stop", json!({ "device": "vm:box" })).0);
+}
+
+#[test]
 fn a_crashed_device_is_reported_and_can_be_started_again() {
     let lab = TestLab::new("crash", &["a"], None);
     lab.run(&["a"]);

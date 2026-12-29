@@ -9,6 +9,10 @@ use std::time::Duration;
 
 pub const VIRTIO_ID_CONSOLE: u32 = 3;
 
+/// What is kept of what the guest says while nobody listens: more than the longest answer of the
+/// agent. Not every system has one, and others print their messages there.
+const MOST_UNHEARD: usize = 32 << 20;
+
 const VIRTIO_CONSOLE_F_SIZE: u64 = 1 << 0;
 
 /// Thread-safe handle shared with Host VMM / CI / AI engine to exchange raw or framed RPC
@@ -30,7 +34,10 @@ impl ConsoleChannel {
 
     /// Append guest-transmitted bytes and wake any host waiter.
     fn push_from_guest(&self, bytes: &[u8]) {
-        self.guest_to_host.lock().unwrap().extend(bytes);
+        let mut unheard = self.guest_to_host.lock().unwrap();
+        let room = MOST_UNHEARD.saturating_sub(unheard.len());
+        unheard.extend(&bytes[..bytes.len().min(room)]);
+        drop(unheard);
         self.guest_data_ready.notify_all();
     }
 
@@ -185,5 +192,22 @@ impl VirtioDevice for VirtioConsole {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_guest_that_nobody_listens_to_is_not_kept_whole() {
+        let channel = ConsoleChannel::new();
+        let piece = vec![7; 1 << 20];
+        (0..40).for_each(|_| channel.push_from_guest(&piece));
+        assert_eq!(channel.guest_tx_available(), MOST_UNHEARD);
+        // Whoever listens hears what comes from now on.
+        assert_eq!(channel.drain_from_guest().len(), MOST_UNHEARD);
+        channel.push_from_guest(b"PONG");
+        assert_eq!(channel.drain_from_guest(), b"PONG");
     }
 }

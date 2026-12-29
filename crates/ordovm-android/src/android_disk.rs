@@ -154,3 +154,12 @@ impl KernelBuilder<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn android_mounts_the_shared_folder_where_everyone_looks_for_it() {
+        let mount = format!("mount 9p {} {} ", super::ANDROID_SHARE_TAG, ordovm_proto::ANDROID_SHARE);
+        assert!(super::GUESTD_RC.contains(&mount), "{mount}");
+    }
+}

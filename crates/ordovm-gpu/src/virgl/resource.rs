@@ -199,6 +199,9 @@ pub fn unpack_target(target: u32, samples: u32) -> Option<u32> {
 
 impl Resource {
     pub fn new(gl: &Rc<Gl>, d: Description) -> Result<Self, String> {
+        if d.target == 0 && d.last_level != 0 {
+            return Err(format!("a buffer with {} smaller ones", d.last_level));
+        }
         let storage = if d.target == 0 && d.bind & BIND_STAGING != 0 {
             Storage::Guest
         } else if d.target == 0 {
@@ -250,20 +253,21 @@ impl Resource {
         Some((view.clone(), wanted))
     }
 
-    /// Check a region, and fill in what the guest left out of the layout.
-    fn plan(&self, format: &Format, level: u32, r: &Region, l: &mut Layout) -> Result<(u32, u32, u64), String> {
+    /// Whether a level has all of a region. Blocks of compressed pictures may stick out at the edges.
+    pub fn has(&self, format: &Format, level: u32, r: &Region) -> Result<(), String> {
         let (width, height, depth) = self.level_size(level);
         let fits = |at: u32, size: u32, whole: u32| at.checked_add(size).is_some_and(|end| end <= whole);
-        // Blocks of compressed pictures may stick out at the edges.
-        let (whole_width, whole_height) =
-            (width.next_multiple_of(format.block.0), height.next_multiple_of(format.block.1));
-        if level > self.description.last_level
-            || !fits(r.x, r.width, whole_width)
-            || !fits(r.y, r.height, whole_height)
-            || !fits(r.z, r.depth, depth)
-        {
-            return Err(format!("{r:?} is outside of level {level} ({width}x{height}x{depth})"));
-        }
+        let fine = level <= self.description.last_level
+            && fits(r.x, r.width, width.next_multiple_of(format.block.0))
+            && fits(r.y, r.height, height.next_multiple_of(format.block.1))
+            && fits(r.z, r.depth, depth);
+        fine.then_some(()).ok_or_else(|| format!("{r:?} is outside of level {level} ({width}x{height}x{depth})"))
+    }
+
+    /// Check a region, and fill in what the guest left out of the layout.
+    fn plan(&self, format: &Format, level: u32, r: &Region, l: &mut Layout) -> Result<(u32, u32, u64), String> {
+        self.has(format, level, r)?;
+        let (width, height, _) = self.level_size(level);
         let (line, slice) = format.size(r.width, r.height);
         let lines = r.height.div_ceil(format.block.1);
         if l.stride == 0 {

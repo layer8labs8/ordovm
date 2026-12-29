@@ -73,12 +73,14 @@ impl Machine for LinuxMachine {
         }
         let mut patience = Duration::from_secs(10);
         let mut press = None;
-        if self.has_agent {
-            if let Err(e) = runtime.exec("sh", &["-c".into(), POWER_OFF.into()], 20_000) {
-                tracing::warn!("cannot shut Linux down cleanly: {e}");
-                return;
+        let told = self.has_agent && match runtime.exec("sh", &["-c".into(), POWER_OFF.into()], 20_000) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!("the agent does not answer, so the power button shuts Linux down: {e}");
+                false
             }
-        } else {
+        };
+        if !told && !self.off.is_triggered() {
             // It stops its services first, and may give each of them 90 seconds. An installer often
             // does not listen at all.
             self.power_button.shut_down();
@@ -117,9 +119,10 @@ impl Booter for LinuxBooter {
     fn boot(&self, machines: &Machines, key: &str) -> Result<Booted, String> {
         let name = vm_name(key).ok_or_else(|| format!("`{key}` is not a Linux VM"))?;
         let manager = machines.vms.as_ref().ok_or("no Linux VMs")?;
+        manager.get(name)?;
+        let lock = manager.lock_suspended(name)?;
         let spec = manager.get(name)?;
         check_memory(spec.ram_mib)?;
-        let lock = manager.lock_suspended(name)?;
         let mut vm = MicroVm::new(spec.vm_config(spec.disk_mode)).map_err(|e| e.to_string())?;
         let suspended = manager.suspend_path(name);
         let go_on = suspended.is_file();

@@ -288,7 +288,7 @@ impl Booter for AndroidBooter {
         let state = (!device.spec.ai_testing).then(|| store.suspend_path(name));
         let session = LiveAgentSession::new_android_with_snapshot(device.vm, device.base_snapshot)
             .map_err(|e| e.to_string())?
-            .with_share(store.share_dir(name), "/mnt/ordovm");
+            .with_share(store.share_dir(name), ordovm_proto::ANDROID_SHARE);
         let screen = Screen::Live(Live { touch: session.touch_handle(), frames: Frames::Stream(session.frame_reader()) });
         let snapshot_bytes = session.reset_snapshot_size().map(|(stored, _)| stored);
         let runtime = SharedRuntime::new(Box::new(session));

@@ -417,7 +417,7 @@ fn boot_android_agent(t: &AndroidTarget) -> Result<LiveAgentSession> {
         // The run lock lives as long as this process (the OS releases it on exit).
         std::mem::forget(running.lock);
         let session = LiveAgentSession::new_android_with_snapshot(running.vm, running.base_snapshot)?
-            .with_share(store.share_dir(name), "/mnt/droidbox");
+            .with_share(store.share_dir(name), ordovm_proto::ANDROID_SHARE);
         return Ok(session);
     }
     let entrypoint = PulledImage::open_config(&t.android_image)?.entrypoint()?;
@@ -445,7 +445,7 @@ fn boot_android_agent(t: &AndroidTarget) -> Result<LiveAgentSession> {
             .map(|p| format!(", adb on 127.0.0.1:{p}"))
             .unwrap_or_default()
     );
-    let session = LiveAgentSession::new_android(vm, !t.no_reset)?.with_share(share, "/mnt/droidbox");
+    let session = LiveAgentSession::new_android(vm, !t.no_reset)?.with_share(share, ordovm_proto::ANDROID_SHARE);
     match session.reset_snapshot_size() {
         Some((stored, raw)) => eprintln!(
             "[ordovm] reset snapshot: {} MiB in host memory ({} MiB of guest pages before compression)",

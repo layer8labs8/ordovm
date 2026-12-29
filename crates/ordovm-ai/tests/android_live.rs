@@ -85,7 +85,7 @@ fn android_boots_and_is_driven_through_the_agent_api() {
     );
     let mut session = LiveAgentSession::new_android(vm, true)
         .expect("agent session")
-        .with_share(share, "/mnt/droidbox");
+        .with_share(share, ordovm_proto::ANDROID_SHARE);
 
     // Networking: netd must have installed a default route for eth0.
     let (_, route) = shell(&mut session, "ip route get 10.0.2.2");
