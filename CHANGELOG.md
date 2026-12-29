@@ -2,6 +2,12 @@
 
 What is new in every version of OrdoVM.
 
+## [0.1.1] - 2026-12-29
+
+### Changed
+- A new Linux is set up much faster, above all on a hard disk: it no longer waits for the disk after every step. On the test
+  computer, installing the packages of an Ubuntu desktop took half a minute instead of nine. The download takes as long as before.
+
 ## [0.1.0] - 2026-12-29
 
 The first version for everybody. It runs on Windows 10 and 11.
