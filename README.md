@@ -8,8 +8,9 @@
 
 Light, quick to start, and written from scratch in Rust. No QEMU, no Docker.
 
-[![Newest version](https://img.shields.io/github/v/release/layer8labs8/ordovm?include_prereleases&style=flat&color=f97316&label=version)](https://github.com/layer8labs8/ordovm/releases)
+[![Newest version](https://img.shields.io/github/v/release/layer8labs8/ordovm?style=flat&color=f97316&label=version)](https://github.com/layer8labs8/ordovm/releases)
 [![Downloads](https://img.shields.io/github/downloads/layer8labs8/ordovm/total?style=flat&color=f97316&label=downloads)](https://github.com/layer8labs8/ordovm/releases)
+[![Stars](https://img.shields.io/github/stars/layer8labs8/ordovm?style=flat&color=f97316&label=stars)](https://github.com/layer8labs8/ordovm/stargazers)
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-f97316?style=flat)
 ![Android 12](https://img.shields.io/badge/Android-12-f97316?style=flat)
 ![Ubuntu, Debian and Fedora](https://img.shields.io/badge/Linux-Ubuntu%20%7C%20Debian%20%7C%20Fedora-f97316?style=flat)
