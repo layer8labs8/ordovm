@@ -1,0 +1,17 @@
+[package]
+name = "ordovm-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rendering on the graphics card of this computer, without a window"
+
+[dependencies]
+base64.workspace = true
+ordovm-mem = { path = "../ordovm-mem" }
+lz4_flex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "ordovm-android": {
+      "type": "stdio",
+      "command": "${ORDOVM_EXE:-E:/droidbox-data/target/release/ordovm.exe}",
+      "args": ["lab", "mcp"]
+    }
+  }
+}

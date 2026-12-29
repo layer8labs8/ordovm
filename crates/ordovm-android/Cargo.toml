@@ -1,0 +1,21 @@
+[package]
+name = "ordovm-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Android guest support for OrdoVM: kernel builds, Android rootfs images and boot"
+
+[dependencies]
+base64.workspace = true
+ordovm-boot = { path = "../ordovm-boot" }
+ordovm-dev = { path = "../ordovm-dev" }
+ordovm-image = { path = "../ordovm-image" }
+ordovm-proto = { path = "../ordovm-proto" }
+ordovm-snap = { path = "../ordovm-snap" }
+ordovm-vmm = { path = "../ordovm-vmm" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

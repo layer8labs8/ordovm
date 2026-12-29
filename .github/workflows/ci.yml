@@ -1,0 +1,58 @@
+name: CI
+
+# Only when somebody presses "Run workflow": every run uses up the minutes of the account.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Overrides the workstation paths in .cargo/config.toml and rust-toolchain.toml.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_BUILD_JOBS: 4
+  CARGO_TERM_COLOR: always
+  ORDOVM_SKIP_HYPERVISOR_TESTS: 1
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      # GitHub's Windows machines have no nested Hyper-V, so WHPX tests are skipped here and
+      # run on developer machines instead.
+      - run: cargo test --workspace --locked
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable-x86_64-unknown-linux-gnu --profile minimal --target x86_64-unknown-linux-musl
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked --release -p ordovm-guestd --target x86_64-unknown-linux-musl
+
+  # The KVM backend has never run on real hardware before; it may fail until the Linux host
+  # phase is done, without failing the whole workflow.
+  kvm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable-x86_64-unknown-linux-gnu --profile minimal
+      - run: sudo chmod 666 /dev/kvm
+      - run: cargo run --locked -p ordovm-cli -- check
+      - run: cargo run --locked -p ordovm-cli -- selftest

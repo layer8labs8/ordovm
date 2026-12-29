@@ -1,0 +1,19 @@
+[package]
+name = "ordovm-vmm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ordovm-boot = { path = "../ordovm-boot" }
+ordovm-cpu = { path = "../ordovm-cpu" }
+ordovm-dev = { path = "../ordovm-dev" }
+ordovm-hv = { path = "../ordovm-hv" }
+ordovm-image = { path = "../ordovm-image" }
+ordovm-mem = { path = "../ordovm-mem" }
+ordovm-proto = { path = "../ordovm-proto" }
+ordovm-snap = { path = "../ordovm-snap" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

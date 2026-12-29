@@ -1,0 +1,18 @@
+[build]
+jobs = 2
+# Local build cache location for this workstation (small C: drive). On other machines set
+# CARGO_TARGET_DIR, which overrides this value.
+target-dir = "E:/droidbox-data/target"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "linker-flavor=ld.lld"]
+
+[net]
+offline = false
+
+# windows-sys 0.61 (used by iced and rfd for the desktop app) links with raw-dylib, which
+# needs dlltool. The GNU toolchain's llvm-ar acts as llvm-dlltool when run under that name:
+# copy <sysroot>/lib/rustlib/x86_64-pc-windows-gnu/bin/llvm-ar.exe to the path below.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "dlltool=E:/droidbox-data/tools/llvm-dlltool.exe"]

@@ -1,0 +1,23 @@
+[package]
+name = "ordovm-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Background service that owns running Android devices, with one API and MCP server for all"
+
+[dependencies]
+ordovm-ai = { path = "../ordovm-ai" }
+ordovm-android = { path = "../ordovm-android" }
+ordovm-dev = { path = "../ordovm-dev" }
+ordovm-proto = { path = "../ordovm-proto" }
+ordovm-vmm = { path = "../ordovm-vmm" }
+lz4_flex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+ordovm-hv = { path = "../ordovm-hv" }
+ordovm-image = { path = "../ordovm-image" }
+ordovm-snap = { path = "../ordovm-snap" }

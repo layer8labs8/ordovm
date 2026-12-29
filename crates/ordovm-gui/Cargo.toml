@@ -1,0 +1,42 @@
+[package]
+name = "ordovm-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OrdoVM desktop app: manage Android devices and use them in a window"
+
+[[bin]]
+name = "ordovm-gui"
+path = "src/main.rs"
+
+[dependencies]
+ordovm-ai = { path = "../ordovm-ai" }
+ordovm-android = { path = "../ordovm-android" }
+ordovm-dev = { path = "../ordovm-dev" }
+ordovm-image = { path = "../ordovm-image" }
+ordovm-hv = { path = "../ordovm-hv" }
+ordovm-lab = { path = "../ordovm-lab" }
+ordovm-proto = { path = "../ordovm-proto" }
+ordovm-vmm = { path = "../ordovm-vmm" }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "image", "tokio", "advanced"] }
+# Runs what `iced` waits for.
+tokio = { version = "1", default-features = false, features = ["time"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+unicode-width = "0.2.3"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ordovm-setup = { path = "../ordovm-setup" }
+
+[dev-dependencies]
+ordovm-snap = { path = "../ordovm-snap" }
+iced_test = "0.14.0"
+
+# X11 (and XWayland); wayland-sys comes in through rfd. Both load their system libraries at
+# run time, so building needs no development packages.
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["x11"] }
+wayland-sys = { version = "0.31", features = ["dlopen"] }

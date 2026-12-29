@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="1 1 22 22" role="img" aria-label="OrdoVM">
+  <!-- A tent: "ordo" was the camp from which a khan ruled. -->
+  <rect x="1" y="1" width="22" height="22" rx="4" fill="#f97316"/>
+  <g fill="#141414" stroke="#141414" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10.4 4.3 12 6.8 13.6 4.3" fill="none"/>
+    <path d="M12 6.8 19 17.9H5Z"/>
+  </g>
+  <path d="M12 11.4 15 18.9H9Z" fill="#f97316"/>
+</svg>

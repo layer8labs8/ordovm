@@ -1,0 +1,33 @@
+Changes to Linux for OrdoVM, under the licence of Linux itself: the GNU GPL, version 2.
+
+Since Linux 6.9 the pidfd of a reaped process also reports a hang-up. Android's low memory
+killer (as of Android 12) takes any hang-up for its connection to the system server being
+cut, closes that once per process it kills, and ends up spinning on a failing epoll_wait.
+
+--- a/fs/pidfs.c
++++ b/fs/pidfs.c
+@@ -265,7 +265,7 @@
+ 	guard(rcu)();
+ 	task = pid_task(pid, PIDTYPE_PID);
+ 	if (!task)
+-		poll_flags = EPOLLIN | EPOLLRDNORM | EPOLLHUP;
++		poll_flags = EPOLLIN | EPOLLRDNORM;
+ 	else if (task->exit_state && !delay_group_leader(task))
+ 		poll_flags = EPOLLIN | EPOLLRDNORM;
+ 
+
+Every state of a plane starts as a copy of the last one, so the mark that the first picture
+sets would stay for good, and the whole screen go to the host for every letter.
+
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -114,8 +114,7 @@
+ 	 * has changed since the last plane update (page-flip). In this case, a
+ 	 * full plane update should happen because uploads are done per-buffer.
+ 	 */
+-	if (old_plane_state->fb != new_plane_state->fb)
+-		new_plane_state->ignore_damage_clips = true;
++	new_plane_state->ignore_damage_clips = old_plane_state->fb != new_plane_state->fb;
+ 
+ 	crtc_state = drm_atomic_get_crtc_state(state,
+ 					       new_plane_state->crtc);

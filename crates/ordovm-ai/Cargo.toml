@@ -1,0 +1,24 @@
+[package]
+name = "ordovm-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+ordovm-dev = { path = "../ordovm-dev" }
+ordovm-hv = { path = "../ordovm-hv" }
+ordovm-mem = { path = "../ordovm-mem" }
+ordovm-proto = { path = "../ordovm-proto" }
+ordovm-snap = { path = "../ordovm-snap" }
+ordovm-vmm = { path = "../ordovm-vmm" }
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+ordovm-android = { path = "../ordovm-android" }
+ordovm-boot = { path = "../ordovm-boot" }
+ordovm-image = { path = "../ordovm-image" }

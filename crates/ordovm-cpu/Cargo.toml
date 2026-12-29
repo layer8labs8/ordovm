@@ -1,0 +1,10 @@
+[package]
+name = "ordovm-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ordovm-hv = { path = "../ordovm-hv" }
+ordovm-mem = { path = "../ordovm-mem" }
+thiserror.workspace = true

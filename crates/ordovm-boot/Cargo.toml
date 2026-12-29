@@ -1,0 +1,10 @@
+[package]
+name = "ordovm-boot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ordovm-mem = { path = "../ordovm-mem" }
+flate2.workspace = true
+thiserror.workspace = true

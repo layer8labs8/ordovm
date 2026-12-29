@@ -1,0 +1,39 @@
+# Changelog
+
+What is new in every version of OrdoVM.
+
+## [0.1.0] - not released yet
+
+The first version for everybody. It runs on Windows 10 and 11.
+
+### Android
+- Android 12 in a window: touch with the mouse, type, turn it, drop an app file on it to install it.
+- Devices keep what you install, or start fresh every time, which is good for tests.
+- Games can draw on the graphics card of this computer. It works with 640 MB of memory or more.
+
+### Linux
+- Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 45 are made ready with one form or one command: your own user, `sudo`,
+  services and SSH.
+- A graphical desktop in a window of its own, with sound, shared copied text and, if you want, the graphics card (OpenGL 3.3, WebGL).
+- Any other Linux from its ISO file, also with a graphical installer. Tried: Debian 13.8, Alpine 3.25, Linux Mint 27, Ubuntu 26.04.1
+  and Fedora 45.
+- The kernel has what Docker, Podman and WireGuard need.
+- Memory that a machine has freed goes back to this computer.
+
+### All machines
+- *Suspend* and *Resume*, *Restore points*, *Clone*, larger disks, a shared folder, and ports that lead into a machine.
+- Machines run in the background: they go on when the window is closed, and after this computer has slept.
+- Everything in the window can be done with the command `ordovm`, too.
+
+### AI agents
+- One MCP server with 15 tools: see the screen of an Android device, tap, type, install apps, read its log.
+- An HTTP API that does the same.
+
+### Setup
+- One setup file of about 36 MB installs, updates and removes OrdoVM without administrator rights. It never touches your machines.
+
+### Known limits
+- Tested on one computer, with an Intel processor and graphics card.
+- No microphone, no USB devices, no network between machines, no IPv6 for them, and one screen per machine.
+- Windows as a guest does not work. OrdoVM itself does not run on Linux yet as it does on Windows, and not on a Mac.
+- The setup file is not signed, so Windows warns when you start it.
