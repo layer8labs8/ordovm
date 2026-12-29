@@ -1231,7 +1231,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut vm = MicroVm::new(MicroVmConfig {
             ram_mib: 32,
             enable_local_apic: false,
@@ -1280,7 +1280,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let kernel_path = crate::paths::kernel();
         if !kernel_path.exists() {
             return;
@@ -1341,7 +1341,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let kernel_path = crate::paths::kernel();
         let guestd_path = crate::paths::guestd();
         if !kernel_path.exists() || !guestd_path.exists() {
@@ -1575,7 +1575,8 @@ mod tests {
         assert!(matches!(metrics, GuestResponse::Metrics(_)));
 
         // The guest stays alive between host calls: it keeps servicing its LAPIC timer while
-        // the host sleeps. A guest frozen between RPCs would only tick during the RPCs.
+        // the host sleeps. A guest frozen between RPCs would only tick during the RPCs, which is
+        // hardly ever. How often an idle Linux ticks depends on its kernel: from 15 to 50 times a second.
         assert!(vm.is_running(), "rpc_call must leave the guest running");
         let local_timer_irqs = |vm: &mut MicroVm| -> u64 {
             let resp = vm
@@ -1601,11 +1602,11 @@ mod tests {
                 .sum()
         };
         let before = local_timer_irqs(&mut vm);
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(1000));
         let after = local_timer_irqs(&mut vm);
         assert!(
-            after.saturating_sub(before) >= 20,
-            "guest handled only {} timer interrupts while the host was idle for 500 ms",
+            after.saturating_sub(before) >= 8,
+            "guest handled only {} timer interrupts while the host was idle for a second",
             after.saturating_sub(before)
         );
 
@@ -1760,7 +1761,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut vm = MicroVm::new(MicroVmConfig {
             ram_mib: 32,
             enable_local_apic: false,
@@ -1806,7 +1807,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let kernel_path = crate::paths::kernel();
         let alpine_path = crate::paths::data_file("alpine-initrd.cpio.gz");
         if !kernel_path.exists() || !alpine_path.exists() {
@@ -1870,7 +1871,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let kernel_path = crate::paths::kernel();
         let alpine_path = crate::paths::data_file("alpine-initrd.cpio.gz");
         if !kernel_path.exists() || !alpine_path.exists() {
@@ -1982,7 +1983,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let (kernel, ubuntu) = (crate::paths::kernel(), crate::paths::data_file("ubuntu-initrd.cpio.gz"));
         if !kernel.exists() || !ubuntu.exists() || !crate::paths::guestd().exists() {
             return;
@@ -2028,7 +2029,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let kernel_path = crate::paths::kernel();
         let alpine_path = crate::paths::data_file("alpine-initrd.cpio.gz");
         let ubuntu_path = crate::paths::data_file("ubuntu-initrd.cpio.gz");
@@ -2129,7 +2130,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let kernel_path = crate::paths::kernel();
         let alpine_path = crate::paths::data_file("alpine-initrd.cpio.gz");
         if !kernel_path.exists() || !alpine_path.exists() {
@@ -2218,7 +2219,7 @@ mod tests {
         if !ordovm_hv::hypervisor_tests_enabled() {
             return;
         }
-        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap();
+        let _guard = WHPX_TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let kernel_path = PathBuf::from(r"C:\Program Files\WSL\tools\kernel");
         let alpine_path = PathBuf::from(r"E:\droidbox-data\alpine-initrd.cpio.gz");
         if !kernel_path.exists() || !alpine_path.exists() {
