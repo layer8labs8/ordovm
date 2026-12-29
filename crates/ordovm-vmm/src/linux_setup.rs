@@ -164,6 +164,8 @@ fn set_up(spec: &ManagedVmSpec, setup: &LinuxSetup, progress: &mut dyn FnMut(&st
     config.shared_dirs.clear();
     let mut vm = MicroVm::new(config).map_err(|e| e.to_string())?;
     spec.load_kernel(&mut vm)?;
+    // Nobody needs a half finished system after a power failure.
+    vm.sync_disks_at_the_end();
     let off = vm.off_signal();
     vm.start();
 
