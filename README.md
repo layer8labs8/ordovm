@@ -8,12 +8,13 @@
 
 Light, quick to start, and written from scratch in Rust. No QEMU, no Docker.
 
+[![Newest version](https://img.shields.io/github/v/release/layer8labs8/ordovm?include_prereleases&style=flat&color=f97316&label=version)](https://github.com/layer8labs8/ordovm/releases)
+[![Downloads](https://img.shields.io/github/downloads/layer8labs8/ordovm/total?style=flat&color=f97316&label=downloads)](https://github.com/layer8labs8/ordovm/releases)
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-f97316?style=flat)
 ![Android 12](https://img.shields.io/badge/Android-12-f97316?style=flat)
-![Ubuntu 24.04](https://img.shields.io/badge/Ubuntu-24.04-f97316?style=flat)
+![Ubuntu, Debian and Fedora](https://img.shields.io/badge/Linux-Ubuntu%20%7C%20Debian%20%7C%20Fedora-f97316?style=flat)
 ![100% Rust](https://img.shields.io/badge/Rust-100%25-1f1f23?style=flat)
 ![Works with AI agents](https://img.shields.io/badge/AI%20agents-MCP-1f1f23?style=flat)
-![In development](https://img.shields.io/badge/status-in%20development-1f1f23?style=flat)
 [![License: AGPL-3.0 or commercial](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-1f1f23?style=flat)](COMMERCIAL.md)
 
 [What it does](#what-it-does) · [Pictures](#pictures) · [Quick start](#quick-start) · [AI agents](#let-an-ai-use-it) · [Sponsors](#sponsors) · [Contact](#contact) · [Reference](REFERENCE.md)
