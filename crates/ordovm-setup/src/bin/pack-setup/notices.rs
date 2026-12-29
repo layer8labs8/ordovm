@@ -79,6 +79,7 @@ pub fn text(workspace: &Path) -> Result<String, String> {
          OrdoVM itself is under the GNU Affero General Public License, version 3 (LICENSE.txt), or under a\n\
          commercial license: layer8labs8@gmail.com. The Linux kernel next to it is a program of its own, under the\n\
          GNU General Public License, version 2 (KERNEL.txt). Neither changes the licences below.\n\n\
+         The source of OrdoVM: https://github.com/layer8labs8/ordovm\n\n\
          The systems that run in the machines come from their own publishers and are not part of OrdoVM.\n\n",
     );
     out += &format!("{LINE}\nLibraries\n{LINE}\n\n");

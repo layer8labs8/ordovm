@@ -39,7 +39,8 @@ impl Source {
             "ordovm-kernel is Linux {version}, under the GNU General Public License, version 2, which is below.\n\
              This is so whichever license you have for OrdoVM: the kernel is a program of its own.\n\n\
              Its complete source, with the changes and the settings, is in {ARCHIVE}. You get that\n\
-             where you got OrdoVM-Setup.exe. Linux without the changes is also at\n\
+             where you got OrdoVM-Setup.exe, and at https://github.com/layer8labs8/ordovm/releases\n\
+             next to every version. Linux without the changes is also at\n\
              https://cdn.kernel.org/pub/linux/kernel/v{major}.x/linux-{number}.tar.xz\n\n\n{GPL}"
         )
     }
