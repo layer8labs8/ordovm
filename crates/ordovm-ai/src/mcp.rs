@@ -4,6 +4,7 @@
 //! AI client or coding agent (Antigravity, Claude, Cursor, Windsurf, Gemini CLI, Codex, Ollama,
 //! or custom HTTP/MCP automation).
 
+use crate::server::command_time;
 use crate::session::AgentRuntime;
 use ordovm_dev::virtio::gpu::ScreenshotFormat;
 use ordovm_proto::{AgentAction, AndroidKey};
@@ -94,7 +95,7 @@ fn mcp_tools_schema() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "default": 30000 }
+                    "timeout_ms": { "type": "integer", "default": 30000, "maximum": 165000 }
                 },
                 "required": ["command"]
             }
@@ -279,7 +280,7 @@ fn dispatch_tool_call(
                 .get("command")
                 .and_then(|v| v.as_str())
                 .ok_or((-32602, "missing `command`".into()))?;
-            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
+            let timeout_ms = command_time(args.get("timeout_ms").and_then(|v| v.as_u64()));
             let (code, stdout, stderr) = runtime
                 .exec("sh", &["-c".to_string(), command.to_string()], timeout_ms)
                 .map_err(|e| (-32000, e.to_string()))?;

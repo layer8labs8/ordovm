@@ -101,10 +101,9 @@ impl VirtioSnd {
 
     /// Take a piece of sound; it goes back to the guest when it has been heard.
     fn take(&mut self, chain: DescriptorChain, mem: &GuestMemory) {
-        let mut sound = chain.read_all(mem).unwrap_or_default();
+        let mut sound = chain.read_first(mem, 4 + MAX_PIECE).unwrap_or_default();
         // The number of the stream comes first; the only one is 0.
         sound.drain(..sound.len().min(4));
-        sound.truncate(MAX_PIECE);
         self.pending.push_back(chain);
         self.tell(Order::Play { sound, clock: self.clock.clone() });
     }

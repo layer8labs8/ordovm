@@ -12,7 +12,7 @@ use crate::virtio::queue::VirtQueue;
 use ordovm_mem::GuestMemory;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -53,15 +53,20 @@ const EISDIR: u32 = 21;
 const EINVAL: u32 = 22;
 const ENOSYS: u32 = 38;
 const ENOTEMPTY: u32 = 39;
+const ELOOP: u32 = 40;
 const EOPNOTSUPP: u32 = 95;
 
 // Linux open / unlink / setattr flags
 const O_WRONLY: u32 = 0o1;
 const O_RDWR: u32 = 0o2;
+const O_EXCL: u32 = 0o200;
 const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
 const AT_REMOVEDIR: u32 = 0x200;
 const P9_SETATTR_SIZE: u32 = 0x0000_0008;
+
+/// So many links one after the other are followed, as Linux does.
+const MAX_LINKS: usize = 40;
 
 const QID_DIR: u8 = 0x80;
 const QID_FILE: u8 = 0x00;
@@ -72,6 +77,8 @@ struct FidEntry {
     open_file: Option<File>,
     /// Whether `open_file` was opened for writing (needed to reopen after snapshot restore).
     writable: bool,
+    /// Whether everything written goes to the end of the file.
+    append: bool,
 }
 
 impl FidEntry {
@@ -80,6 +87,7 @@ impl FidEntry {
             rel,
             open_file: None,
             writable: false,
+            append: false,
         }
     }
 }
@@ -124,29 +132,52 @@ impl Virtio9p {
         &self.root_dir
     }
 
-    /// Resolve a relative path to a host path strictly inside `self.root_dir`.
+    /// Resolve a relative path to the real host path of what is there, strictly inside
+    /// `self.root_dir`.
     ///
     /// `step_rel` already rejects `..` escapes lexically; this additionally follows host
     /// symlinks / NTFS junctions placed inside the share and refuses (`EACCES`) any path
-    /// whose real location lies outside the share root.
+    /// whose real location lies outside the share root. No link is left in the result.
     fn host_path(&self, rel: &Path) -> Result<PathBuf, u32> {
-        let full = if rel.as_os_str().is_empty() {
-            self.root_dir.clone()
-        } else {
-            self.root_dir.join(rel)
-        };
-        // The target may not exist yet (create/mkdir), so check its deepest existing ancestor.
-        let mut probe = full.as_path();
-        loop {
-            match fs::canonicalize(probe) {
-                Ok(real) if real.starts_with(&self.root_dir) => return Ok(full),
-                Ok(_) => return Err(EACCES),
-                Err(_) => match probe.parent() {
-                    Some(parent) => probe = parent,
-                    None => return Err(EACCES),
-                },
-            }
+        self.inside(&self.root_dir.join(rel))
+    }
+
+    /// The real path of what is at `path`, if that is in the share.
+    fn inside(&self, path: &Path) -> Result<PathBuf, u32> {
+        let real = fs::canonicalize(path).map_err(io_to_errno)?;
+        if real.starts_with(&self.root_dir) { Ok(real) } else { Err(EACCES) }
+    }
+
+    /// Where the entry `name` of the folder `dir` is, or would be: its relative path, and the one
+    /// on the host. If a link is there, then the link itself is meant.
+    fn host_entry(&self, dir: &Path, name: &str) -> Result<(PathBuf, PathBuf), u32> {
+        let rel = Self::step_rel(dir, name)?;
+        if matches!(name, "." | "..") {
+            return Err(EINVAL);
         }
+        Ok((rel, self.host_path(dir)?.join(name)))
+    }
+
+    /// Open the file at `at`, a path from `host_entry`, and make it if it is not there.
+    fn create_file(&self, mut at: PathBuf, flags: u32) -> Result<File, u32> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        for _ in 0..MAX_LINKS {
+            // This makes a file only where nothing is, so it follows no link out of the share.
+            match opts.clone().create_new(true).open(&at) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && (flags & O_EXCL) == 0 => {}
+                made => return made.map_err(io_to_errno),
+            }
+            match self.inside(&at) {
+                Err(ENOENT) => {}
+                real => return opts.truncate((flags & O_TRUNC) != 0).open(real?).map_err(io_to_errno),
+            }
+            // A link to a file that is not there: that one is made, if its folder is in the share.
+            let target = at.parent().unwrap_or(&self.root_dir).join(fs::read_link(&at).map_err(io_to_errno)?);
+            let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { return Err(EACCES) };
+            at = self.inside(dir)?.join(name);
+        }
+        Err(ELOOP)
     }
 
     /// Validate a single 9P path component and return updated jailed relative path.
@@ -196,7 +227,10 @@ impl Virtio9p {
         let size = u32::from_le_bytes(req[0..4].try_into().unwrap()) as usize;
         let msg_type = req[4];
         let tag = u16::from_le_bytes(req[5..7].try_into().unwrap());
-        let body = &req[7..size.min(req.len())];
+        // The size counts the header too.
+        let Some(body) = req.get(7..size.min(req.len())) else {
+            return encode_lerror(tag, EINVAL);
+        };
 
         let mut r = Reader::new(body);
         let result = match msg_type {
@@ -323,6 +357,7 @@ impl Virtio9p {
             if let Some(entry) = self.fids.get_mut(&fid) {
                 entry.open_file = Some(file);
                 entry.writable = want_write;
+                entry.append = (flags & O_APPEND) != 0;
             }
         }
 
@@ -343,20 +378,14 @@ impl Virtio9p {
         let _gid = r.u32()?;
 
         let dir_rel = self.fids.get(&fid).ok_or(EBADF)?.rel.clone();
-        let file_rel = Self::step_rel(&dir_rel, name)?;
-        let full = self.host_path(&file_rel)?;
-
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        if (flags & O_TRUNC) != 0 {
-            opts.truncate(true);
-        }
-        let file = opts.open(&full).map_err(io_to_errno)?;
+        let (file_rel, full) = self.host_entry(&dir_rel, name)?;
+        let file = self.create_file(full, flags)?;
         let qid = self.qid_for(&file_rel)?;
         if let Some(entry) = self.fids.get_mut(&fid) {
             entry.rel = file_rel;
             entry.open_file = Some(file);
             entry.writable = true;
+            entry.append = (flags & O_APPEND) != 0;
         }
 
         let mut w = Writer::new();
@@ -370,10 +399,9 @@ impl Virtio9p {
         let offset = r.u64()?;
         let count = (r.u32()? as usize).min(self.msize.saturating_sub(24) as usize);
 
-        let full = {
-            let entry = self.fids.get(&fid).ok_or(EBADF)?;
-            self.host_path(&entry.rel)?
-        };
+        let entry = self.fids.get(&fid).ok_or(EBADF)?;
+        // A file that is open may have been deleted.
+        let full = if entry.open_file.is_none() { self.host_path(&entry.rel)? } else { PathBuf::new() };
         let entry = self.fids.get_mut(&fid).ok_or(EBADF)?;
         if entry.open_file.is_none() {
             let f = File::open(&full).map_err(io_to_errno)?;
@@ -401,10 +429,9 @@ impl Virtio9p {
         let count = r.u32()? as usize;
         let data = r.take(count)?;
 
-        let full = {
-            let entry = self.fids.get(&fid).ok_or(EBADF)?;
-            self.host_path(&entry.rel)?
-        };
+        let entry = self.fids.get(&fid).ok_or(EBADF)?;
+        // A file that is open may have been deleted.
+        let full = if entry.open_file.is_none() { self.host_path(&entry.rel)? } else { PathBuf::new() };
         let entry = self.fids.get_mut(&fid).ok_or(EBADF)?;
         if entry.open_file.is_none() {
             let f = OpenOptions::new()
@@ -416,7 +443,9 @@ impl Virtio9p {
             entry.writable = true;
         }
         let f = entry.open_file.as_mut().unwrap();
-        f.seek(SeekFrom::Start(offset)).map_err(io_to_errno)?;
+        // The guest does not know what others have added since it looked at the size.
+        let at = if entry.append { SeekFrom::End(0) } else { SeekFrom::Start(offset) };
+        f.seek(at).map_err(io_to_errno)?;
         let n = f.write(data).map_err(io_to_errno)?;
 
         let mut w = Writer::new();
@@ -568,8 +597,7 @@ impl Virtio9p {
         let _mode = r.u32()?;
         let _gid = r.u32()?;
         let dir_rel = self.fids.get(&dfid).ok_or(EBADF)?.rel.clone();
-        let target_rel = Self::step_rel(&dir_rel, name)?;
-        let full = self.host_path(&target_rel)?;
+        let (target_rel, full) = self.host_entry(&dir_rel, name)?;
         fs::create_dir(&full).map_err(io_to_errno)?;
         let qid = self.qid_for(&target_rel)?;
         Ok(qid.to_vec())
@@ -583,8 +611,7 @@ impl Virtio9p {
         let name = r.str()?;
         let flags = r.u32()?;
         let dir_rel = self.fids.get(&dfid).ok_or(EBADF)?.rel.clone();
-        let target_rel = Self::step_rel(&dir_rel, name)?;
-        let full = self.host_path(&target_rel)?;
+        let (_, full) = self.host_entry(&dir_rel, name)?;
         if (flags & AT_REMOVEDIR) != 0 {
             fs::remove_dir(&full).map_err(io_to_errno)?;
         } else {
@@ -603,9 +630,9 @@ impl Virtio9p {
         let new_name = r.str()?;
         let old_dir = self.fids.get(&old_dfid).ok_or(EBADF)?.rel.clone();
         let new_dir = self.fids.get(&new_dfid).ok_or(EBADF)?.rel.clone();
-        let old_rel = Self::step_rel(&old_dir, old_name)?;
-        let new_rel = Self::step_rel(&new_dir, new_name)?;
-        fs::rename(self.host_path(&old_rel)?, self.host_path(&new_rel)?).map_err(io_to_errno)?;
+        let (_, old) = self.host_entry(&old_dir, old_name)?;
+        let (_, new) = self.host_entry(&new_dir, new_name)?;
+        fs::rename(old, new).map_err(io_to_errno)?;
         Ok(Vec::new())
     }
 
@@ -673,6 +700,7 @@ impl VirtioDevice for Virtio9p {
                     .collect::<Vec<_>>()
                     .join("/"),
                 open: e.open_file.as_ref().map(|_| e.writable),
+                append: e.append,
             })
             .collect();
         fids.sort_by_key(|f| f.fid);
@@ -702,6 +730,7 @@ impl VirtioDevice for Virtio9p {
                 continue;
             }
             let mut entry = FidEntry::new(rel);
+            entry.append = saved.append;
             if let Some(writable) = saved.open {
                 let reopened = self.host_path(&entry.rel).ok().and_then(|full| {
                     OpenOptions::new()
@@ -755,7 +784,6 @@ fn encode_lerror(tag: u16, errno: u32) -> Vec<u8> {
 }
 
 fn io_to_errno(e: std::io::Error) -> u32 {
-    use std::io::ErrorKind;
     match e.kind() {
         ErrorKind::NotFound => ENOENT,
         ErrorKind::PermissionDenied => EACCES,
@@ -847,5 +875,217 @@ impl Writer {
 
     fn into_inner(self) -> Vec<u8> {
         self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ordovm_mem::GuestMemory;
+
+    const O_CREAT: u32 = 0o100;
+
+    struct Share {
+        device: Virtio9p,
+        base: PathBuf,
+    }
+
+    impl Share {
+        /// The folder `shared`, with the folder `outside` next to it.
+        fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!("ordovm-9p-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(base.join("outside")).unwrap();
+            let device = Virtio9p::new("t", base.join("shared"), false).unwrap();
+            let mut share = Self { device, base };
+            share.ask(P9_TVERSION, |w| {
+                w.u32(65536);
+                w.str("9P2000.L");
+            })
+            .unwrap();
+            share.ask(P9_TATTACH, |w| {
+                w.u32(0);
+                w.u32(u32::MAX);
+                w.str("root");
+                w.str("");
+                w.u32(0);
+            })
+            .unwrap();
+            share
+        }
+
+        fn ask(&mut self, kind: u8, body: impl FnOnce(&mut Writer)) -> Result<Vec<u8>, u32> {
+            let mut w = Writer::new();
+            body(&mut w);
+            let answer = self.device.handle_message(&encode_reply(kind, 1, &w.into_inner()));
+            match answer[4] {
+                P9_RLERROR => Err(u32::from_le_bytes(answer[7..11].try_into().unwrap())),
+                _ => Ok(answer[7..].to_vec()),
+            }
+        }
+
+        fn walk(&mut self, fid: u32, names: &[&str]) -> Result<Vec<u8>, u32> {
+            self.ask(P9_TWALK, |w| {
+                w.u32(0);
+                w.u32(fid);
+                w.u16(names.len() as u16);
+                names.iter().for_each(|name| w.str(name));
+            })
+        }
+
+        /// Make `name` in the shared folder, and keep it open as `fid`.
+        fn create(&mut self, fid: u32, name: &str, flags: u32) -> Result<Vec<u8>, u32> {
+            self.walk(fid, &[]).unwrap();
+            self.ask(P9_TLCREATE, |w| {
+                w.u32(fid);
+                w.str(name);
+                [flags, 0o644, 0].into_iter().for_each(|v| w.u32(v));
+            })
+        }
+
+        fn open(&mut self, fid: u32, name: &str, flags: u32) -> Result<Vec<u8>, u32> {
+            self.walk(fid, &[name])?;
+            self.ask(P9_TLOPEN, |w| {
+                w.u32(fid);
+                w.u32(flags);
+            })
+        }
+
+        fn write(&mut self, fid: u32, at: u64, text: &str) {
+            self.ask(P9_TWRITE, |w| {
+                w.u32(fid);
+                w.u64(at);
+                w.u32(text.len() as u32);
+                w.bytes(text.as_bytes());
+            })
+            .unwrap();
+        }
+
+        fn text(&self, name: &str) -> String {
+            fs::read_to_string(self.base.join("shared").join(name)).unwrap()
+        }
+
+        fn outside(&self) -> usize {
+            fs::read_dir(self.base.join("outside")).unwrap().count()
+        }
+    }
+
+    impl Drop for Share {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// Windows lets only some users make links.
+    fn link(target: &Path, at: &Path) -> bool {
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, at);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, at);
+        if let Err(e) = &made {
+            eprintln!("skipped: {e}");
+        }
+        made.is_ok()
+    }
+
+    #[test]
+    fn a_message_shorter_than_its_header_is_refused() {
+        let mut share = Share::new("short");
+        for size in 0..7u32 {
+            let message = [&size.to_le_bytes()[..], &[P9_TVERSION, 1, 0, 0, 0]].concat();
+            assert_eq!(share.device.handle_message(&message), encode_lerror(1, EINVAL));
+        }
+    }
+
+    #[test]
+    fn files_are_made_changed_and_removed() {
+        let mut share = Share::new("files");
+        share.create(1, "a", O_CREAT | O_RDWR | O_EXCL).unwrap();
+        share.write(1, 0, "hello");
+        assert_eq!(share.text("a"), "hello");
+        assert_eq!(share.create(2, "a", O_CREAT | O_RDWR | O_EXCL).unwrap_err(), EEXIST);
+        share.create(2, "a", O_CREAT | O_RDWR).unwrap();
+        assert_eq!(share.text("a"), "hello");
+        share.create(3, "a", O_CREAT | O_RDWR | O_TRUNC).unwrap();
+        assert_eq!(share.text("a"), "");
+        for fid in 1..4 {
+            share.ask(P9_TCLUNK, |w| w.u32(fid)).unwrap();
+        }
+        share.ask(P9_TRENAMEAT, |w| {
+            w.u32(0);
+            w.str("a");
+            w.u32(0);
+            w.str("b");
+        })
+        .unwrap();
+        assert_eq!(share.walk(4, &["a"]).unwrap_err(), ENOENT);
+        share.ask(P9_TUNLINKAT, |w| {
+            w.u32(0);
+            w.str("b");
+            w.u32(0);
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(share.base.join("shared")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn several_programs_add_to_one_file() {
+        let mut share = Share::new("append");
+        share.create(1, "log", O_CREAT | O_WRONLY | O_APPEND).unwrap();
+        share.open(2, "log", O_WRONLY | O_APPEND).unwrap();
+        // Both looked at the size when the file was empty.
+        share.write(1, 0, "one\n");
+        share.write(2, 0, "two\n");
+        let state = share.device.save_state();
+        share.device.restore_state(&state, &GuestMemory::with_mib(1).unwrap());
+        share.write(1, 0, "three\n");
+        assert_eq!(share.text("log"), "one\ntwo\nthree\n");
+        share.open(3, "log", O_RDWR).unwrap();
+        share.write(3, 0, "ONE");
+        assert_eq!(share.text("log"), "ONE\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn links_do_not_lead_out() {
+        let mut share = Share::new("links");
+        let (shared, outside) = (share.base.join("shared"), share.base.join("outside"));
+        if !link(&outside.join("new"), &shared.join("out")) {
+            return;
+        }
+        assert!(link(Path::new("later"), &shared.join("in")));
+        assert_eq!(share.create(1, "out", O_CREAT | O_RDWR).unwrap_err(), EACCES);
+        assert!(share.open(2, "out", O_RDWR).is_err());
+        assert_eq!(share.outside(), 0);
+        // Links to what is in the folder work, also before it is there.
+        share.create(3, "in", O_CREAT | O_RDWR).unwrap();
+        share.write(3, 0, "x");
+        assert_eq!(share.text("later"), "x");
+        // One that leads somewhere is removed, not what it leads to.
+        fs::write(outside.join("new"), "kept").unwrap();
+        assert_eq!(share.open(4, "out", O_RDWR).unwrap_err(), EACCES);
+        share.ask(P9_TUNLINKAT, |w| {
+            w.u32(0);
+            w.str("out");
+            w.u32(0);
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(outside.join("new")).unwrap(), "kept");
+        assert!(!shared.join("out").exists());
+    }
+
+    /// Everybody can make these on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn junctions_do_not_lead_out() {
+        let mut share = Share::new("junctions");
+        let (at, outside) = (share.base.join("shared").join("out"), share.base.join("outside"));
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&at).arg(&outside).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(share.walk(1, &["out"]).unwrap_err(), EACCES);
+        assert!(share.create(2, "out", O_CREAT | O_RDWR).is_err());
+        // The target is gone: nothing is made in its place.
+        fs::remove_dir(&outside).unwrap();
+        assert!(share.create(3, "out", O_CREAT | O_RDWR).is_err());
+        assert!(!outside.exists());
     }
 }

@@ -86,12 +86,20 @@ struct Counters {
     turned_off: Arc<AtomicBool>,
     restart: AtomicBool,
     cut: AtomicUsize,
+    does_not_shut_down: AtomicBool,
     console: Arc<Echo>,
 }
 
 struct FakeMachine(Arc<Counters>, PathBuf);
 
 impl Machine for FakeMachine {
+    fn stop(&self) -> Result<(), String> {
+        match self.0.does_not_shut_down.load(Ordering::SeqCst) {
+            true => Err("its power was cut".into()),
+            false => Ok(()),
+        }
+    }
+
     fn suspend(&self) -> Result<(), String> {
         std::fs::write(&self.1, "state").map_err(|e| e.to_string())
     }
@@ -257,6 +265,20 @@ fn failures_and_cancelled_starts_are_reported() {
     assert!(e.contains("no kernel"), "{e}");
     assert!(lab.client.start("missing").is_err());
     assert_eq!(lab.counters.alive.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_machine_that_did_not_shut_down_is_reported() {
+    let lab = TestLab::new("power", &["a"], None);
+    lab.run(&["a"]);
+    lab.counters.does_not_shut_down.store(true, Ordering::SeqCst);
+    let e = lab.client.stop("a").unwrap_err().to_string();
+    assert!(e.contains("is off, but") && e.contains("power was cut"), "{e}");
+    assert_eq!(lab.client.device("a").unwrap().status, DeviceStatus::Stopped);
+    // The next time it does.
+    lab.counters.does_not_shut_down.store(false, Ordering::SeqCst);
+    lab.run(&["a"]);
+    lab.client.stop("a").unwrap();
 }
 
 #[test]

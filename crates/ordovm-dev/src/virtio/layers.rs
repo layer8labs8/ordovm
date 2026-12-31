@@ -46,7 +46,7 @@ impl LayerFiles {
                 let file = open(path)?;
                 let mut bits = vec![0; map_len(image.metadata()?.len())];
                 read_at(&file, &mut bits, 0)?;
-                Some(Map { file, bits, changed: BTreeSet::new() })
+                Some(Map { file, bits, changed: BTreeSet::new(), unsynced: false })
             }
         };
         Ok(Layer { image, path: self.image.clone(), map })
@@ -63,6 +63,8 @@ struct Map {
     bits: Vec<u8>,
     /// Pages of the map that are not in its file yet.
     changed: BTreeSet<usize>,
+    /// The file has something that a power failure would still undo.
+    unsynced: bool,
 }
 
 struct Layer {
@@ -99,16 +101,18 @@ impl Layer {
     }
 
     fn write_map(&mut self, sync: bool) -> io::Result<()> {
-        let Some(map) = self.map.as_mut().filter(|map| !map.changed.is_empty()) else { return Ok(()) };
+        let Some(map) = &mut self.map else { return Ok(()) };
+        map.unsynced |= !map.changed.is_empty();
         for &page in &map.changed {
             let start = page * MAP_PAGE;
             let end = (start + MAP_PAGE).min(map.bits.len());
             write_at(&map.file, &map.bits[start..end], start as u64)?;
         }
-        if sync {
-            map.file.sync_data()?;
-        }
         map.changed.clear();
+        if sync && map.unsynced {
+            map.file.sync_data()?;
+            map.unsynced = false;
+        }
         Ok(())
     }
 }
@@ -127,6 +131,11 @@ impl LayeredDisk {
         let layers = files.iter().enumerate().map(|(i, files)| files.open(writable && i == 0));
         let layers = layers.collect::<io::Result<Vec<_>>>()?;
         let len = layers.first().ok_or(io::ErrorKind::InvalidInput)?.image.metadata()?.len();
+        for layer in &layers {
+            if layer.image.metadata()?.len() != len {
+                return Err(io::Error::other(format!("{} does not have the size of the disk", layer.path.display())));
+            }
+        }
         if layers.last().is_some_and(|lowest| lowest.map.is_some()) {
             return Err(io::Error::other("the lowest layer of the disk is missing"));
         }

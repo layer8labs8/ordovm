@@ -3,14 +3,16 @@
 //! with real `sync_data()` flush semantics.
 
 use crate::virtio::layers::LayeredDisk;
-use crate::virtio::mmio::VirtioDevice;
+use crate::virtio::mmio::{DeviceState, VirtioDevice};
 use crate::virtio::queue::VirtQueue;
 use ordovm_mem::GuestMemory;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub const VIRTIO_ID_BLOCK: u32 = 2;
 pub const SECTOR_SIZE: usize = 512;
@@ -137,14 +139,14 @@ impl BlkBacking {
         }
     }
 
-    fn write(&mut self, sector: u64, data: &[u8]) -> bool {
+    fn write(&mut self, sector: u64, data: &[u8]) -> std::io::Result<()> {
         let start = sector * SECTOR_SIZE as u64;
         match self {
             Self::Memory(v) => {
                 v[start as usize..start as usize + data.len()].copy_from_slice(data);
-                true
+                Ok(())
             }
-            Self::File(disk) => lock(disk).write(start, data).is_ok(),
+            Self::File(disk) => lock(disk).write(start, data),
         }
     }
 
@@ -174,7 +176,16 @@ pub struct VirtioBlk {
     sectors_written: u64,
     persistent_writes: u64,
     instance: u64,
+    /// When a write was last tried that found no room on the disk of this computer.
+    no_room: Option<Instant>,
+    /// There may be requests that nobody told this device about.
+    look: bool,
+    #[cfg(test)]
+    host_is_full: bool,
 }
+
+/// So often a write is tried again that found no room.
+const NEXT_TRY: Duration = Duration::from_secs(1);
 
 impl VirtioBlk {
     pub fn from_bytes(mut data: Vec<u8>, read_only: bool, id: &str) -> Self {
@@ -233,6 +244,10 @@ impl VirtioBlk {
             sectors_written: 0,
             persistent_writes: 0,
             instance: next_instance_id(),
+            no_room: None,
+            look: false,
+            #[cfg(test)]
+            host_is_full: false,
         }
     }
 
@@ -278,12 +293,7 @@ impl VirtioBlk {
         sectors.sort_by_key(|(s, _)| *s);
         let count = sectors.len();
         for (sec, data) in sectors {
-            if !self.backing.write(sec, &data) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    format!("failed to commit sector {sec}"),
-                ));
-            }
+            self.backing.write(sec, &data)?;
         }
         let _ = self.backing.sync();
         Ok(count)
@@ -326,7 +336,18 @@ impl VirtioBlk {
             DiskMode::Persistent => {
                 // Even a write that fails may have changed something.
                 self.persistent_writes += count;
-                if !self.backing.write(sector, data) {
+                let written = self.backing.write(sector, data);
+                #[cfg(test)]
+                let written = if self.host_is_full { Err(ErrorKind::StorageFull.into()) } else { written };
+                if let Err(e) = written {
+                    if e.kind() == ErrorKind::StorageFull {
+                        if self.no_room.is_none() {
+                            tracing::warn!("no room is left for what the machine writes to its disk; it waits for some");
+                        }
+                        self.no_room = Some(Instant::now());
+                    } else {
+                        tracing::warn!("writing to the disk of the machine: {e}");
+                    }
                     return false;
                 }
             }
@@ -468,9 +489,10 @@ impl VirtioDevice for VirtioBlk {
     }
 
     fn process_queue(&mut self, queue_idx: usize, queue: &mut VirtQueue, mem: &GuestMemory) -> bool {
-        if queue_idx != 0 {
+        if queue_idx != 0 || self.no_room.is_some_and(|tried| tried.elapsed() < NEXT_TRY) {
             return false;
         }
+        let waited = self.no_room.take().is_some();
         let mut used_any = false;
         let mut buffer = Vec::new();
         while let Some(chain) = queue.pop(mem) {
@@ -548,11 +570,34 @@ impl VirtioDevice for VirtioBlk {
                 }
             }
 
+            if self.no_room.is_some() {
+                // An error would make the system give up its disk. So it gets no answer yet, and
+                // this and everything after it is done when there is room again.
+                queue.put_back();
+                return used_any;
+            }
             let _ = mem.write_u8(status_desc.addr, status);
             queue.add_used(mem, chain.head_index, written_len);
             used_any = true;
         }
+        if waited {
+            tracing::info!("there is room again for what the machine writes");
+        }
         used_any
+    }
+
+    fn poll_host_events(&mut self, queues: &mut [VirtQueue], mem: &GuestMemory) -> bool {
+        let look = std::mem::take(&mut self.look) || self.no_room.is_some();
+        look && queues.first_mut().is_some_and(|queue| self.process_queue(0, queue, mem))
+    }
+
+    fn reset(&mut self) {
+        self.no_room = None;
+    }
+
+    fn restore_state(&mut self, _state: &DeviceState, _mem: &GuestMemory) {
+        // The machine may have been waiting when it was saved.
+        (self.no_room, self.look) = (None, true);
     }
 }
 
@@ -637,6 +682,57 @@ mod tests {
         let now = VirtioBlk::from_file_with_mode(&path, DiskMode::Persistent, "t").unwrap();
         assert!(snap_sig.check_unchanged(&now.disk_signature()).is_err());
         drop(now);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_write_waits_until_the_computer_has_room_for_it() {
+        let path = temp_disk("room");
+        let mut blk = VirtioBlk::from_file_with_mode(&path, DiskMode::Persistent, "t").unwrap();
+        let mem = GuestMemory::with_mib(1).unwrap();
+        let mut queues = [VirtQueue::new(8)];
+        (queues[0].ready, queues[0].desc_addr, queues[0].driver_addr, queues[0].device_addr) = (true, 0x1000, 0x2000, 0x3000);
+        // Two requests: write a sector to 5, and to 6. Each has a head, data and a status.
+        for n in 0..2u16 {
+            let base = 0x4000 + u64::from(n) * 0x1000;
+            mem.write_u32(base, VIRTIO_BLK_T_OUT).unwrap();
+            mem.write_u64(base + 8, 5 + u64::from(n)).unwrap();
+            mem.write_slice(base + 0x100, &[0xA0 + n as u8; SECTOR_SIZE]).unwrap();
+            mem.write_u8(base + 0x400, 0xFF).unwrap();
+            for (i, (at, len, flags)) in [(base, 16, 1), (base + 0x100, 512, 1), (base + 0x400, 1, 2)].into_iter().enumerate() {
+                let index = n * 3 + i as u16;
+                let desc = 0x1000 + u64::from(index) * 16;
+                mem.write_u64(desc, at).unwrap();
+                mem.write_u32(desc + 8, len).unwrap();
+                mem.write_u16(desc + 12, flags).unwrap();
+                mem.write_u16(desc + 14, index + 1).unwrap();
+            }
+            mem.write_u16(0x2004 + u64::from(n) * 2, n * 3).unwrap();
+        }
+        mem.write_u16(0x2002, 2).unwrap();
+        let status = |n: u64| {
+            let mut byte = [0];
+            mem.read_slice(0x4400 + n * 0x1000, &mut byte).unwrap();
+            byte[0]
+        };
+        blk.host_is_full = true;
+        assert!(!blk.process_queue(0, &mut queues[0], &mem));
+        assert!(!blk.poll_host_events(&mut queues, &mem));
+        blk.no_room = Some(Instant::now() - NEXT_TRY);
+        assert!(!blk.poll_host_events(&mut queues, &mem));
+        assert_eq!((status(0), status(1), queues[0].next_avail, queues[0].next_used), (0xFF, 0xFF, 0, 0));
+        // A machine that goes on from its saved state knows nothing of the wait.
+        blk.no_room = None;
+        blk.host_is_full = false;
+        assert!(!blk.poll_host_events(&mut queues, &mem));
+        blk.restore_state(&DeviceState::None, &mem);
+        assert!(blk.poll_host_events(&mut queues, &mem));
+        assert_eq!((status(0), status(1), queues[0].next_used), (0, 0, 2));
+        let mut data = [0; 2 * SECTOR_SIZE];
+        assert!(blk.read(5, &mut data));
+        assert_eq!((data[0], data[SECTOR_SIZE]), (0xA0, 0xA1));
+        assert!(blk.no_room.is_none() && !blk.poll_host_events(&mut queues, &mem));
+        drop(blk);
         let _ = std::fs::remove_file(&path);
     }
 

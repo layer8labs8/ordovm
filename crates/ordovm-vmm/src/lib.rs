@@ -260,6 +260,8 @@ pub struct MicroVm {
     runner: VcpuRunner,
     vm: Box<dyn VmBackend>,
     vcpu_count: u32,
+    /// Speed of the clock counter, 0 if the hypervisor does not tell.
+    tsc_hz: u64,
     mem: Arc<GuestMemory>,
     bus: SharedDeviceBus,
     uart: Arc<Mutex<Uart16550>>,
@@ -291,6 +293,7 @@ impl MicroVm {
         config.validate()?;
         let vcpu_count = config.vcpu_count.clamp(1, 16);
         let backend = default_backend()?;
+        let tsc_hz = backend.capabilities().map_or(0, |c| c.processor_clock_hz);
         let mem = Arc::new(GuestMemory::with_mib(config.ram_mib)?);
 
         let mut vm = backend.create_vm(VmHvConfig {
@@ -547,6 +550,7 @@ impl MicroVm {
             runner,
             vm,
             vcpu_count,
+            tsc_hz,
             mem,
             bus,
             uart,
@@ -597,7 +601,7 @@ impl MicroVm {
             &self.mem,
             kernel,
             initrd,
-            &with_a_reliable_clock(cmdline),
+            &with_a_reliable_clock(cmdline, clock_to_tell(host_vendor(), self.tsc_hz)),
             Some(layout::ACPI_RSDP_ADDR),
         )?;
         let regs = linux_entry_regs(loaded.entry_rip, loaded.boot_params_gpa);
@@ -1204,20 +1208,47 @@ pub fn set_clock_command() -> String {
 /// Linux compares the TSC with its own ticks and gives it up when they differ. Here ticks get
 /// lost while this computer is busy; the TSC is right. There is no other clock: without it, the
 /// time of the guest falls behind and its processors never rest.
-fn with_a_reliable_clock(cmdline: &str) -> String {
-    match cmdline.split_whitespace().any(|word| word.starts_with("tsc=")) {
-        true => cmdline.into(),
-        // In front, because what follows a `--` is for the first program.
-        false => format!("tsc=reliable {cmdline}"),
+fn with_a_reliable_clock(cmdline: &str, tsc_khz: Option<u64>) -> String {
+    let has = |name: &str| cmdline.split_whitespace().any(|word| word.starts_with(name));
+    let mut words = String::new();
+    // In front, because what follows a `--` is for the first program.
+    if !has("tsc=") {
+        words.push_str("tsc=reliable ");
     }
+    if let Some(khz) = tsc_khz.filter(|_| !has("tsc_early_khz=")) {
+        words.push_str(&format!("tsc_early_khz={khz} "));
+    }
+    words + cmdline
+}
+
+/// Linux reads the speed of the clock counter from CPUID on Intel processors only. On others it
+/// measures it against a timer chip, which this machine has none of: without this number it finds
+/// no speed, then no timer, and stands still early in its start.
+fn clock_to_tell(vendor: [u8; 12], tsc_hz: u64) -> Option<u64> {
+    (vendor != *b"GenuineIntel" && tsc_hz >= 1_000_000).then_some(tsc_hz / 1000)
+}
+
+fn host_vendor() -> [u8; 12] {
+    let id = std::arch::x86_64::__cpuid(0);
+    let mut vendor = [0; 12];
+    for (part, word) in vendor.chunks_mut(4).zip([id.ebx, id.edx, id.ecx]) {
+        part.copy_from_slice(&word.to_le_bytes());
+    }
+    vendor
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn linux_is_told_to_trust_the_clock() {
-        assert_eq!(super::with_a_reliable_clock("quiet -- a"), "tsc=reliable quiet -- a");
-        assert_eq!(super::with_a_reliable_clock("quiet tsc=unstable"), "quiet tsc=unstable");
+        use super::with_a_reliable_clock as with;
+        assert_eq!(with("quiet -- a", None), "tsc=reliable quiet -- a");
+        assert_eq!(with("quiet tsc=unstable", None), "quiet tsc=unstable");
+        assert_eq!(with("quiet -- a", Some(3_800_000)), "tsc=reliable tsc_early_khz=3800000 quiet -- a");
+        assert_eq!(with("tsc_early_khz=1 tsc=reliable", Some(2)), "tsc_early_khz=1 tsc=reliable");
+        assert_eq!(super::clock_to_tell(*b"AuthenticAMD", 3_800_000_123), Some(3_800_000));
+        assert_eq!(super::clock_to_tell(*b"AuthenticAMD", 0), None);
+        assert_eq!(super::clock_to_tell(*b"GenuineIntel", 3_800_000_000), None);
     }
 
     use super::*;

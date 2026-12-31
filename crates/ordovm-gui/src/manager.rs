@@ -13,6 +13,9 @@ use crate::host::Status;
 use crate::look::{self, Icon, icon};
 use crate::{App, Message, plural, util};
 
+/// With less than this left on the disk, the window says so.
+const LITTLE_ROOM_MIB: u64 = 1024;
+
 /// What the page of a machine shows, whatever kind it is.
 struct Machine<'a> {
     key: String,
@@ -47,6 +50,10 @@ impl App {
             let hide = button(text("×").size(14)).padding([0, 8]).style(button::text).on_press(Message::HideNotice);
             let line = row![text(notice).size(12), space::horizontal(), hide].align_y(Alignment::Center);
             main = main.push(look::thin()).push(container(line).padding([4, 12]));
+        }
+        if let Some(left) = self.disk_left.filter(|&left| left < LITTLE_ROOM_MIB) {
+            let line = format!("The disk of this PC is almost full ({left} MB free). Machines stand still when they find no room for what they write; they go on when there is some again.");
+            main = main.push(look::thin()).push(container(text(line).size(12)).padding([4, 12]));
         }
         column![self.tools(), row![self.library(), main].height(Length::Fill)].into()
     }

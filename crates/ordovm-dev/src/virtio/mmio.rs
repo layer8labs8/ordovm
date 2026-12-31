@@ -91,6 +91,9 @@ pub struct P9FidState {
     pub rel: String,
     /// `Some(writable)` when the fid had an open file handle.
     pub open: Option<bool>,
+    /// Whether everything written goes to the end of the file.
+    #[serde(default)]
+    pub append: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,7 +317,10 @@ impl<D: VirtioDevice> VirtioMmioTransport<D> {
             0x050 => {
                 let q_idx = val as usize;
                 if let Some(q) = self.queues.get_mut(q_idx) {
-                    if self.device.process_queue(q_idx, q, mem) {
+                    q.take_what_is_there(mem);
+                    let worked = self.device.process_queue(q_idx, q, mem);
+                    q.take_everything();
+                    if worked {
                         self.raise_used_irq();
                     }
                 }

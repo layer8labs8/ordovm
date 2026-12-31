@@ -354,4 +354,35 @@ mod tests {
         assert_eq!(colour(Colour::Indexed(16), FOREGROUND), Color::BLACK);
         assert_eq!(colour(Colour::Indexed(231), FOREGROUND), Color::WHITE);
     }
+
+    /// Every letter with a colour of its own is a text of its own.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_coloured_text_costs() {
+        use iced::advanced::renderer::Headless;
+        let (cols, rows) = (200, 50);
+        for coloured in [false, true] {
+            let new = <iced::Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), None);
+            let mut renderer = iced_test::futures::futures::executor::block_on(new).unwrap();
+            let mut t = Terminal::new(cols, rows);
+            for n in 0..cols * rows {
+                let colour = if coloured { format!("\x1b[38;5;{}m", n * 7 % 256) } else { String::new() };
+                t.feed(format!("{colour}{}", (b'a' + (n * 11 % 26) as u8) as char).as_bytes());
+            }
+            let (picture, size) = (t.picture(0), area(cols, rows));
+            let mut view = TerminalView::new(&picture, 1, |_| (), ());
+            let mut tree = Tree::new(&view as &dyn Widget<(), Theme, iced::Renderer>);
+            let node = view.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let bounds = Rectangle::with_size(size);
+            for _ in 0..2 {
+                let begin = std::time::Instant::now();
+                renderer.reset(bounds);
+                let style = renderer::Style::default();
+                view.draw(&tree, &mut renderer, &Theme::Light, &style, Layout::new(&node), mouse::Cursor::Unavailable, &bounds);
+                let pixels = renderer.screenshot(Size::new(size.width as u32, size.height as u32), 1.0, BACKGROUND);
+                let sum = pixels.iter().fold(7u64, |sum, &b| sum.wrapping_mul(31).wrapping_add(u64::from(b)));
+                println!("coloured {coloured}: {:?}, picture {sum:x}", begin.elapsed());
+            }
+        }
+    }
 }

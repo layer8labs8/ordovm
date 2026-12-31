@@ -8,6 +8,9 @@ pub const VIRTQ_DESC_F_NEXT: u16 = 1;
 pub const VIRTQ_DESC_F_WRITE: u16 = 2;
 pub const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 
+/// The device takes chains that are in tables of their own.
+pub const VIRTIO_F_INDIRECT_DESC: u64 = 1 << 28;
+
 /// Linux makes chains in tables of their own that are longer than the queue: one descriptor for
 /// every page of a list of pages, which itself says where the memory of a large picture is.
 const LONGEST_CHAIN: usize = 4096;
@@ -50,6 +53,17 @@ pub struct DescriptorChain {
 }
 
 impl DescriptorChain {
+    /// The first readable bytes, at most `most`.
+    pub fn read_first(&self, mem: &GuestMemory, most: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for d in self.descriptors.iter().filter(|d| !d.is_write_only()) {
+            let start = out.len();
+            out.resize(start + (d.len as usize).min(most - start), 0);
+            mem.read_slice(d.addr, &mut out[start..]).ok()?;
+        }
+        Some(out)
+    }
+
     /// Gather all readable (device-read) descriptor bytes into a contiguous Vec.
     pub fn read_all(&self, mem: &GuestMemory) -> Option<Vec<u8>> {
         let mut out = Vec::new();
@@ -97,6 +111,10 @@ pub struct VirtQueue {
     pub device_addr: u64,
     pub next_avail: u16,
     pub next_used: u16,
+    /// Up to where the chains are taken while a notification is answered. Another processor of the
+    /// guest could go on adding some, and nobody else would ever get to the devices.
+    #[serde(skip)]
+    until: Option<u16>,
 }
 
 impl VirtQueue {
@@ -110,7 +128,23 @@ impl VirtQueue {
             device_addr: 0,
             next_avail: 0,
             next_used: 0,
+            until: None,
         }
+    }
+
+    /// From now on, [`Self::pop`] gives only the chains that are there already. The driver notifies
+    /// the device of all that come later.
+    pub fn take_what_is_there(&mut self, mem: &GuestMemory) {
+        self.until = mem.read_u16(self.driver_addr.wrapping_add(2)).ok();
+    }
+
+    pub fn take_everything(&mut self) {
+        self.until = None;
+    }
+
+    /// Let the chain that [`Self::pop`] gave last be the next one again.
+    pub fn put_back(&mut self) {
+        self.next_avail = self.next_avail.wrapping_sub(1);
     }
 
     pub fn reset(&mut self) {
@@ -142,8 +176,16 @@ impl VirtQueue {
         if !self.ready || self.size == 0 || !self.size.is_power_of_two() {
             return None;
         }
+        // No more chains are out than fit in the queue, however often the driver says that there are
+        // new ones: each of them is kept somewhere until it is answered.
+        if self.next_avail.wrapping_sub(self.next_used) >= self.size {
+            return None;
+        }
         fence(Ordering::Acquire);
-        let avail_idx = mem.read_u16(self.driver_addr + 2).ok()?;
+        let avail_idx = match self.until {
+            Some(until) => until,
+            None => mem.read_u16(self.driver_addr.wrapping_add(2)).ok()?,
+        };
         // There is room for `size` chains, so a driver never has more of them waiting.
         let waiting = avail_idx.wrapping_sub(self.next_avail);
         if waiting == 0 || waiting > self.size {
@@ -151,7 +193,7 @@ impl VirtQueue {
         }
 
         let ring_slot = self.next_avail % self.size;
-        let head_index = mem.read_u16(self.driver_addr + 4 + (ring_slot as u64) * 2).ok()?;
+        let head_index = mem.read_u16(self.driver_addr.wrapping_add(4 + (ring_slot as u64) * 2)).ok()?;
         self.next_avail = self.next_avail.wrapping_add(1);
         let descriptors = self.chain(mem, head_index)?;
         Some(DescriptorChain { head_index, descriptors })
@@ -191,12 +233,12 @@ impl VirtQueue {
             return;
         }
         let ring_slot = self.next_used % self.size;
-        let elem_addr = self.device_addr + 4 + (ring_slot as u64) * 8;
+        let elem_addr = self.device_addr.wrapping_add(4 + (ring_slot as u64) * 8);
         let _ = mem.write_u32(elem_addr, head_index as u32);
-        let _ = mem.write_u32(elem_addr + 4, written_len);
+        let _ = mem.write_u32(elem_addr.wrapping_add(4), written_len);
         fence(Ordering::Release);
         self.next_used = self.next_used.wrapping_add(1);
-        let _ = mem.write_u16(self.device_addr + 2, self.next_used);
+        let _ = mem.write_u16(self.device_addr.wrapping_add(2), self.next_used);
         fence(Ordering::SeqCst);
     }
 }
@@ -227,6 +269,8 @@ mod tests {
     fn offer(queue: &mut VirtQueue, mem: &GuestMemory) -> Option<DescriptorChain> {
         mem.write_u16(AVAILABLE + 4 + u64::from(queue.next_avail % 4) * 2, 0).unwrap();
         mem.write_u16(AVAILABLE + 2, queue.next_avail.wrapping_add(1)).unwrap();
+        // Those before are answered.
+        queue.next_used = queue.next_avail;
         queue.pop(mem)
     }
 
@@ -277,6 +321,13 @@ mod tests {
         // Four, across the end of the numbers.
         mem.write_u16(AVAILABLE + 2, 2).unwrap();
         assert_eq!(std::iter::from_fn(|| queue.pop(&mem)).count(), 4);
+        // Not one more before one of them is answered.
+        mem.write_u16(AVAILABLE + 2, 6).unwrap();
+        assert_eq!(queue.pop(&mem), None);
+        queue.add_used(&mem, 0, 0);
+        assert_eq!(std::iter::from_fn(|| queue.pop(&mem)).count(), 1);
+        queue.next_used = 2;
+        queue.next_avail = 2;
         mem.write_u16(AVAILABLE + 2, 7).unwrap();
         assert_eq!(queue.pop(&mem), None);
         assert_eq!(queue.next_avail, 2);

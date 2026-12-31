@@ -9,6 +9,8 @@ use crate::text;
 #[derive(Debug)]
 pub struct Engine {
     text_pipeline: text::Pipeline,
+    /// What the clip mask lets through at the moment.
+    clip: Rectangle,
 
     #[cfg(feature = "image")]
     pub(crate) raster_pipeline: crate::raster::Pipeline,
@@ -20,11 +22,21 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             text_pipeline: text::Pipeline::new(),
+            clip: Rectangle::with_size(Size::ZERO),
             #[cfg(feature = "image")]
             raster_pipeline: crate::raster::Pipeline::new(),
             #[cfg(feature = "svg")]
             vector_pipeline: crate::vector::Pipeline::new(),
         }
+    }
+
+    pub fn set_clip(
+        &mut self,
+        clip_mask: &mut tiny_skia::Mask,
+        bounds: Rectangle,
+    ) {
+        adjust_clip_mask(clip_mask, bounds);
+        self.clip = bounds;
     }
 
     pub fn draw_quad(
@@ -351,7 +363,7 @@ impl Engine {
                 let clip_mask = match physical_bounds.is_within(&clip_bounds) {
                     true => None,
                     false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
+                        narrow(&mut self.clip, clip_mask, clip_bounds);
                         Some(clip_mask as &_)
                     }
                 };
@@ -389,7 +401,7 @@ impl Engine {
                 let clip_mask = match physical_bounds.is_within(&clip_bounds) {
                     true => None,
                     false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
+                        narrow(&mut self.clip, clip_mask, clip_bounds);
                         Some(clip_mask as &_)
                     }
                 };
@@ -421,14 +433,8 @@ impl Engine {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
-
+                // Clearing the mask takes time for every pixel of the window, and a terminal has
+                // thousands of pieces of text: only a piece at the edge needs it.
                 self.text_pipeline.draw_cached(
                     content,
                     *bounds,
@@ -441,6 +447,8 @@ impl Engine {
                     *shaping,
                     pixels,
                     clip_mask,
+                    &mut self.clip,
+                    clip_bounds,
                     transformation,
                 );
             }
@@ -844,6 +852,19 @@ fn rounded_box_sdf(
     let y = (to_center.y.abs() - size.height() + radius).max(0.0);
 
     (x.powf(2.0) + y.powf(2.0)).sqrt() - radius
+}
+
+/// Clearing the mask takes time for every pixel of the window, so it is only done for another
+/// part of it.
+pub fn narrow(
+    current: &mut Rectangle,
+    clip_mask: &mut tiny_skia::Mask,
+    bounds: Rectangle,
+) {
+    if *current != bounds {
+        adjust_clip_mask(clip_mask, bounds);
+        *current = bounds;
+    }
 }
 
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {

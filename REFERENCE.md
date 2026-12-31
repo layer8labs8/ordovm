@@ -114,6 +114,15 @@ the kernel that the system has there. The desktop takes the size of its window.
   with less its installer starts very slowly.
 - While an installer runs, it does not wait until the disk of this computer has everything. That makes it much faster, but
   if the computer loses its power in the middle, begin the installation again.
+
+A disk of another virtual machine with Linux on it starts, too, if it is a plain one (`.img`). `qemu-img`, which does not come
+with OrdoVM, makes such a disk of those of VMware, VirtualBox and others. The machine then works on this file itself, not on a
+copy:
+
+```powershell
+qemu-img convert -O raw old.vmdk old.img
+ordovm vm import old --file old.img --ram 2048
+```
 - OrdoVM starts the kernel itself, so the system needs no boot loader, but its settings have to be there: those of GRUB,
   `extlinux`, or `/boot/loader/entries`. They have to be on a partition with ext4, without LVM and encryption.
 - Such a system has no agent of OrdoVM inside. There is no shared clipboard, and `ordovm agent` can only use its screen,

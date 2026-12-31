@@ -648,6 +648,90 @@ mod tests {
     }
 
     #[test]
+    fn all_that_a_guest_has_sent_arrives_and_so_does_the_answer() {
+        use crate::virtio::nat::{NatEngine, NetSimConfig};
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        const SIZE: usize = 6_000_000;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // Busy with something else at first, so everything on the way is full.
+            std::thread::sleep(Duration::from_millis(500));
+            let mut all = Vec::new();
+            s.read_to_end(&mut all).unwrap();
+            s.write_all(b"got it").unwrap();
+            all
+        });
+        let nat = NatEngine::new(GUEST_MAC, NetSimConfig { allow_host_loopback: true, ..NetSimConfig::internet_default() }, None);
+        nat.handle_guest_tx(&tcp_from_guest(port, 1000, 0, 0x02, 65535, &[]));
+        let (answer, _) = next_tcp(&nat, Duration::from_secs(5)).expect("SYN-ACK");
+        let number = |f: &[u8], at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+        let ack = number(&answer, 38).wrapping_add(1);
+        nat.handle_guest_tx(&tcp_from_guest(port, 1001, ack, 0x10, 65535, &[]));
+
+        let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let (mut sent, mut taken, mut room) = (0, 0, 65535);
+        let (mut said, mut ended) = (Vec::new(), false);
+        let begin = Instant::now();
+        while !ended {
+            assert!(begin.elapsed() < Duration::from_secs(30), "{taken} of {SIZE} taken, then {said:?}");
+            while sent < SIZE && sent - taken < room {
+                let piece = 1440.min(SIZE - sent).min(room - (sent - taken));
+                // The last piece says that there is no more.
+                let flags = if sent + piece == SIZE { 0x19 } else { 0x18 };
+                nat.handle_guest_tx(&tcp_from_guest(port, 1001 + sent as u32, ack, flags, 65535, &data[sent..sent + piece]));
+                sent += piece;
+            }
+            nat.poll_once();
+            while let Some(f) = nat.pop_rx_ready() {
+                assert_eq!(f[47] & 0x04, 0, "reset");
+                taken = taken.max(number(&f, 42).wrapping_sub(1001) as usize);
+                room = usize::from(u16::from_be_bytes([f[48], f[49]]));
+                said.extend_from_slice(&f[34 + usize::from(f[46] >> 4) * 4..]);
+                ended |= f[47] & 0x01 != 0;
+            }
+        }
+        // The end counts as one more.
+        assert_eq!((taken, said.as_slice()), (SIZE + 1, &b"got it"[..]));
+        assert!(server.join().unwrap() == data);
+        assert_eq!(nat.stats().active_tcp_flows, 1);
+        nat.handle_guest_tx(&tcp_from_guest(port, 1002 + SIZE as u32, ack + 7, 0x10, 65535, &[]));
+        nat.poll_once();
+        assert_eq!(nat.stats().active_tcp_flows, 0);
+    }
+
+    #[test]
+    fn a_question_to_the_name_server_can_be_too_long() {
+        use crate::virtio::nat::{DNS_IP, GATEWAY_MAC, NatEngine, NetSimConfig, ipv4_checksum};
+        // `localhost`, and then parts that are no text.
+        let mut question = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 9];
+        question.extend_from_slice(b"localhost");
+        while question.len() < 65_000 {
+            question.extend_from_slice(&[0xFF; 256]);
+        }
+        question.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let len = question.len() as u16 + 8;
+        let mut f = vec![0u8; 42];
+        f[0..6].copy_from_slice(&GATEWAY_MAC);
+        f[6..12].copy_from_slice(&GUEST_MAC);
+        (f[12], f[14], f[22], f[23]) = (0x08, 0x45, 64, 17);
+        f[16..18].copy_from_slice(&(len + 20).to_be_bytes());
+        f[26..30].copy_from_slice(&[10, 0, 2, 15]);
+        f[30..34].copy_from_slice(&DNS_IP);
+        let sum = ipv4_checksum(&f[14..34]);
+        f[24..26].copy_from_slice(&sum.to_be_bytes());
+        f[34..40].copy_from_slice(&[0x13, 0x88, 0, 53, (len >> 8) as u8, len as u8]);
+        f.extend_from_slice(&question);
+        let nat = NatEngine::new(GUEST_MAC, NetSimConfig::internet_default(), None);
+        nat.handle_guest_tx(&f);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(nat.pop_rx_ready().is_none());
+        assert_eq!(nat.stats().dropped_packets, 1);
+    }
+
+    #[test]
     fn nat_tcp_proxy_connects_to_local_tcp_echo_server_and_transfers_data() {
         use crate::virtio::nat::{NatEngine, NetSimConfig};
         use std::io::{Read, Write};

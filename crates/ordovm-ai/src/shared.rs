@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ordovm_dev::virtio::gpu::ScreenshotFormat;
 use ordovm_proto::{AgentAction, SemanticUiTree};
@@ -30,6 +30,19 @@ impl SharedRuntime {
     pub fn lock(&self) -> MutexGuard<'_, Box<dyn AgentRuntime>> {
         // A panic in one caller must not take the device away from the others.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Like [`Self::lock`], but `None` if the others are not done after `patience`.
+    pub fn lock_within(&self, patience: Duration) -> Option<MutexGuard<'_, Box<dyn AgentRuntime>>> {
+        let deadline = Instant::now() + patience;
+        loop {
+            match self.inner.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 }
 
@@ -290,6 +303,41 @@ mod tests {
         fn stats(&mut self) -> Result<AgentStats, AiError> {
             Err(AiError::Guest("n/a".into()))
         }
+    }
+
+    #[test]
+    fn whoever_stops_a_machine_does_not_wait_for_a_long_command() {
+        struct Nothing;
+        impl AgentRuntime for Nothing {
+            fn ui_tree(&mut self) -> Result<SemanticUiTree, AiError> {
+                Err(AiError::Guest("none".into()))
+            }
+            fn screenshot(&mut self, _: ScreenshotFormat, _: Option<u32>) -> Result<ScreenshotResult, AiError> {
+                Err(AiError::Guest("none".into()))
+            }
+            fn act(&mut self, _: AgentAction) -> Result<String, AiError> {
+                Err(AiError::Guest("none".into()))
+            }
+            fn reset(&mut self) -> Result<RestoreMetrics, AiError> {
+                Err(AiError::NoBaseSnapshot)
+            }
+            fn stats(&mut self) -> Result<AgentStats, AiError> {
+                Err(AiError::Guest("none".into()))
+            }
+        }
+        let shared = SharedRuntime::new(Box::new(Nothing));
+        let busy = shared.lock();
+        std::thread::scope(|scope| {
+            let begin = Instant::now();
+            assert!(scope.spawn(|| shared.lock_within(Duration::from_millis(100)).is_none()).join().unwrap());
+            assert!(begin.elapsed() >= Duration::from_millis(100));
+            let other = scope.spawn(|| shared.lock_within(Duration::from_secs(20)).is_some());
+            std::thread::sleep(Duration::from_millis(50));
+            drop(busy);
+            assert!(other.join().unwrap());
+        });
+        let time = crate::server::command_time;
+        assert_eq!([time(None), time(Some(5)), time(Some(0)), time(Some(u64::MAX))], [30_000, 5, 165_000, 165_000]);
     }
 
     #[test]

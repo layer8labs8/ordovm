@@ -234,6 +234,63 @@ impl Seek for DiskReader {
 #[derive(Debug)]
 pub struct VmLock {
     _file: File,
+    _disk: Option<DiskLock>,
+}
+
+/// Held by whoever writes to a disk image. Several VMs can have the same one, and the file system
+/// on it does not survive two systems at once.
+#[derive(Debug)]
+pub struct DiskLock {
+    _file: File,
+}
+
+impl DiskLock {
+    /// `None` if nothing can be written next to the image, so that nobody can be kept away.
+    pub fn new(disk: &Path) -> Result<Option<Self>, String> {
+        let real = fs::canonicalize(disk).map_err(|e| format!("{}: {e}", disk.display()))?;
+        let mut path = real.into_os_string();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        let mut tries = 20;
+        loop {
+            match Self::open(&path) {
+                Ok(Some(file)) => return Ok(Some(Self { _file: file })),
+                Ok(None) if tries == 0 => return Err(format!("the disk {} is in use by another machine", disk.display())),
+                Err(e) if tries == 0 || e.kind() != std::io::ErrorKind::PermissionDenied => {
+                    tracing::warn!("{}: {e}", path.display());
+                    return Ok(None);
+                }
+                // Whoever had it last, or a virus scanner, may need a moment to let go of it.
+                _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+            tries -= 1;
+        }
+    }
+
+    /// `None` while somebody else has it.
+    #[cfg(windows)]
+    fn open(path: &Path) -> std::io::Result<Option<File>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        // Nobody else can open it, and nothing is left of it afterwards.
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        match options.open(path) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+            file => file.map(Some),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn open(path: &Path) -> std::io::Result<Option<File>> {
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
 }
 
 /// Summary row displayed by `ordovm vm list`.
@@ -358,6 +415,8 @@ impl VmManager {
             name: now.name,
             disk_path: now.disk_path,
             last_started_unix_secs: now.last_started_unix_secs,
+            // Another machine may have got the ports of that time.
+            net_sim: NetSimConfig { port_forwards: now.net_sim.port_forwards, ..then.net_sim.clone() },
             ..then
         })?;
         Ok(point)
@@ -381,12 +440,22 @@ impl VmManager {
 
     /// Like [`Self::lock`], for a VM that may be suspended.
     pub fn lock_suspended(&self, name: &str) -> Result<VmLock, String> {
+        let mut lock = self.lock_folder(name)?;
+        let spec = self.get(name).ok().filter(|spec| spec.disk_mode == DiskMode::Persistent);
+        if let Some(disk) = spec.and_then(|spec| spec.disk_path).filter(|disk| disk.exists()) {
+            lock._disk = DiskLock::new(&disk)?;
+        }
+        Ok(lock)
+    }
+
+    /// Without the disk, which may belong to others too.
+    fn lock_folder(&self, name: &str) -> Result<VmLock, String> {
         validate_vm_name(name)?;
         let path = self.vm_dir(name).join("run.lock");
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path);
         let file = file.map_err(|e| format!("{}: {e}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(VmLock { _file: file }),
+            Ok(()) => Ok(VmLock { _file: file, _disk: None }),
             Err(fs::TryLockError::WouldBlock) => Err(format!("VM '{name}' is already running, or still being set up")),
             Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
         }
@@ -555,6 +624,12 @@ impl VmManager {
         if !disk_path.exists() {
             return Err(format!("disk/image not found: {}", disk_path.display()));
         }
+        // It is started from other folders too.
+        let disk_path = std::path::absolute(&disk_path).map_err(|e| format!("{}: {e}", disk_path.display()))?;
+        // The disk of another virtual machine has partitions, and a kernel and a boot loader of its
+        // own, just like one that an installer has filled here.
+        let disk = DiskPoints::new(&disk_path).open(DiskMode::ReadOnly).map_err(|e| format!("{}: {e}", disk_path.display()))?;
+        let installed = initrd.is_none() && installed::boot_files(&mut DiskReader { disk, at: 0 }).is_ok_and(|files| files.is_some());
         fs::create_dir_all(dir.join("snapshots"))
             .map_err(|e| format!("failed to create VM dir: {e}"))?;
 
@@ -567,10 +642,10 @@ impl VmManager {
             cmdline,
             disk_path: Some(disk_path),
             disk_mode,
-            root_on_disk,
+            root_on_disk: root_on_disk && !installed,
             shared_dirs,
             net_sim,
-            installed: false,
+            installed,
             iso: None,
             desktop: None,
             created_unix_secs: now_unix(),
@@ -610,7 +685,14 @@ impl VmManager {
         let cfg_path = self.vm_dir(name).join("vm.json");
         let raw = fs::read_to_string(&cfg_path)
             .map_err(|_| format!("VM '{name}' not found at {}", cfg_path.display()))?;
-        serde_json::from_str(&raw).map_err(|e| format!("corrupt vm.json for '{name}': {e}"))
+        let mut spec: ManagedVmSpec = serde_json::from_str(&raw).map_err(|e| format!("corrupt vm.json for '{name}': {e}"))?;
+        // The folder may have been moved or copied since: it is this machine, with the disk in it.
+        spec.name = name.into();
+        let own = self.vm_dir(name).join("disk.img");
+        if let Some(disk) = spec.disk_path.as_mut().filter(|disk| **disk != own && own.is_file()) {
+            *disk = own;
+        }
+        Ok(spec)
     }
 
     /// Change the settings of a VM that is off. They are read when nobody else can write them.
@@ -762,7 +844,7 @@ impl VmManager {
         if !dir.exists() {
             return Err(format!("VM '{name}' does not exist"));
         }
-        drop(self.lock_suspended(name)?);
+        drop(self.lock_folder(name)?);
         fs::remove_dir_all(&dir).map_err(|e| format!("delete VM '{name}' failed: {e}"))
     }
 }
@@ -789,6 +871,52 @@ mod tests {
         drop(store.lock("box").unwrap());
         fs::write(store.suspend_path("box"), "state").unwrap();
         store.delete("box").unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_vms_do_not_write_to_one_disk() {
+        let dir = std::env::temp_dir().join(format!("ordovm-one-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = VmManager::new(dir.join("vms")).unwrap();
+        let image = dir.join("system.img");
+        fs::write(&image, vec![0; 1 << 20]).unwrap();
+        let import = |name, mode| {
+            let (kernel, disk) = (PathBuf::from("kernel"), image.clone());
+            store.create_from_existing_disk(name, 1, 128, kernel, None, String::new(), disk, mode, true, Vec::new(), Default::default()).unwrap();
+        };
+        import("a", DiskMode::Persistent);
+        import("b", DiskMode::Persistent);
+        import("reader", DiskMode::CopyOnWrite);
+        let running = store.lock("a").unwrap();
+        assert!(store.lock("b").unwrap_err().contains("in use by another machine"));
+        assert!(DiskLock::new(&image).is_err());
+        drop(store.lock("reader").unwrap());
+        store.delete("b").unwrap();
+        import("b", DiskMode::Persistent);
+        drop(running);
+        drop(store.lock("b").unwrap());
+        // Nothing is left next to the image.
+        #[cfg(windows)]
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_folder_is_a_machine_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("ordovm-copied-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = VmManager::new(dir.join("vms")).unwrap();
+        store.create("one", 1, 128, "kernel".into(), None, String::new(), 1, DiskMode::Persistent, Vec::new(), Default::default()).unwrap();
+        fs::create_dir(dir.join("vms/two")).unwrap();
+        for file in ["vm.json", "disk.img"] {
+            fs::copy(dir.join("vms/one").join(file), dir.join("vms/two").join(file)).unwrap();
+        }
+        let two = store.get("two").unwrap();
+        assert_eq!((two.name.as_str(), two.disk_path.unwrap()), ("two", store.vm_dir("two").join("disk.img")));
+        assert_eq!(store.get("one").unwrap().disk_path.unwrap(), store.vm_dir("one").join("disk.img"));
+        let _both = (store.lock("one").unwrap(), store.lock("two").unwrap());
+        drop(_both);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

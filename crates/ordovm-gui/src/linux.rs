@@ -391,9 +391,19 @@ impl App {
             // The first one is most often for SSH.
             FormInput::AddPort if form.ports.is_empty() => form.ports.push(("2222".into(), "22".into())),
             FormInput::AddPort => form.ports.push(Default::default()),
-            FormInput::RemovePort(line) => drop(form.ports.remove(line)),
-            FormInput::PortOutside(line, port) => form.ports[line].0 = port,
-            FormInput::PortInside(line, port) => form.ports[line].1 = port,
+            // The second click of a double click can belong to a picture that still shows the line.
+            FormInput::RemovePort(line) if line < form.ports.len() => drop(form.ports.remove(line)),
+            FormInput::RemovePort(_) => {}
+            FormInput::PortOutside(line, port) => {
+                if let Some(ports) = form.ports.get_mut(line) {
+                    ports.0 = port;
+                }
+            }
+            FormInput::PortInside(line, port) => {
+                if let Some(ports) = form.ports.get_mut(line) {
+                    ports.1 = port;
+                }
+            }
         }
         Task::none()
     }

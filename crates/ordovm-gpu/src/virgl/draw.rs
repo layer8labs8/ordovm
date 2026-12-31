@@ -929,11 +929,12 @@ impl Renderer {
             }
             (Storage::Texture(a, a_format), Storage::Texture(b, b_format)) => {
                 let (width, height, depth) = (w.u(10), w.u(11), w.u(12));
+                // OpenGL also copies blocks of compressed pictures to pixels as large as they are, but
+                // not every driver counts right then. Guests are not told that it works.
+                if (a_format.block, a_format.bytes) != (b_format.block, b_format.bytes) {
+                    return Err("between textures whose formats do not have the same block".into());
+                }
                 from.has(a_format, w.u(6), &Region { x: w.u(7), y: w.u(8), z: w.u(9), width, height, depth })?;
-                // The size is that of the source, and what is copied are whole blocks.
-                let there = |size: u32, block: u32, other: u32| if block == other { size } else { size.div_ceil(block) * other };
-                let width = there(width, a_format.block.0, b_format.block.0);
-                let height = there(height, a_format.block.1, b_format.block.1);
                 to.has(b_format, w.u(1), &Region { x: w.u(2), y: w.u(3), z: w.u(4), width, height, depth })?;
                 // SAFETY: see `switch`; both regions exist.
                 unsafe {

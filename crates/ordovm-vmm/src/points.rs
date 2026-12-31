@@ -84,6 +84,22 @@ struct Index {
 }
 
 impl Index {
+    /// Whether it can be true. With a wrong number in it, files of the disk could be deleted.
+    fn check(&self) -> io::Result<()> {
+        let known = |layer: u32| layer == 0 || self.below.contains_key(&layer);
+        let layers = self.below.values().chain([&self.top]).chain(self.points.iter().map(|entry| &entry.layer));
+        let numbers = self.below.keys().chain(self.points.iter().map(|entry| &entry.point.id));
+        let fine = !self.below.contains_key(&0)
+            && layers.copied().all(known)
+            && self.points.iter().all(|entry| entry.layer != self.top)
+            && numbers.max().is_none_or(|&highest| highest <= self.last)
+            && self.last < u32::MAX - 2;
+        if !fine {
+            return Err(io::Error::other("the list of restore points is damaged"));
+        }
+        self.below.keys().try_for_each(|&layer| self.chain(layer).map(drop))
+    }
+
     fn next(&mut self) -> u32 {
         self.last += 1;
         self.last
@@ -149,10 +165,37 @@ impl DiskPoints {
 
     fn read(&self) -> io::Result<Index> {
         match fs::read(self.index_path()) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Index::default()),
-            Err(e) => Err(e),
+            Ok(bytes) => {
+                let index: Index = serde_json::from_slice(&bytes)?;
+                index.check()?;
+                Ok(index)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.has_written_layers() => Ok(Index::default()),
+            Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", self.index_path().display()))),
         }
+    }
+
+    /// Without the index, a machine must not go on from its oldest disk: that would spoil what is
+    /// on top of it. Empty layers are what is left of the first point when making it was interrupted.
+    fn has_written_layers(&self) -> bool {
+        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|file| file.path());
+        let mut maps = files.filter(|path| path.extension().is_some_and(|e| e == "map"));
+        maps.any(|map| fs::read(map).map_or(true, |bits| bits.iter().any(|&b| b != 0)))
+    }
+
+    /// Files that belong to nothing: making a point was interrupted.
+    fn leftovers(&self, index: &Index) -> Vec<PathBuf> {
+        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let unknown = files.filter(|file| {
+            let name = file.file_name();
+            let Some((number, kind)) = name.to_str().and_then(|name| name.split_once('.')) else { return false };
+            number.parse::<u32>().is_ok_and(|id| match kind {
+                "img" | "map" => !index.below.contains_key(&id),
+                "dbsnap" => !index.points.iter().any(|entry| entry.point.id == id),
+                _ => kind == "dbsnap.tmp",
+            })
+        });
+        unknown.map(|file| file.path()).collect()
     }
 
     /// The new index counts from the moment that it has its name.
@@ -272,19 +315,31 @@ impl DiskPoints {
             self.remove_layer(new);
             return Err(failed(e));
         }
-        // It would not fit to the disk any more.
-        match fs::remove_file(suspended) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                self.remove_layer(new);
-                return Err(failed(e));
+        // What the machine is now stays complete until the new index counts: its memory gets another
+        // name, and that of the point is already next to it.
+        let (aside, next) = (beside(suspended, "old"), beside(suspended, "next"));
+        let commit = || -> io::Result<()> {
+            if point.running {
+                share_file(&self.state_path(id), &next)?;
             }
-            _ => {}
+            if suspended.is_file() {
+                fs::rename(suspended, &aside)?;
+            }
+            self.save(&index)
+        };
+        if let Err(e) = commit() {
+            if aside.is_file() {
+                let _ = fs::rename(&aside, suspended);
+            }
+            remove(&next);
+            self.remove_layer(new);
+            return Err(failed(e));
         }
-        self.save(&index).map_err(&failed)?;
-        self.remove_layer(old);
         if point.running {
-            share_file(&self.state_path(id), suspended).map_err(&failed)?;
+            fs::rename(&next, suspended).map_err(&failed)?;
         }
+        remove(&aside);
+        self.remove_layer(old);
         Ok((point, settings))
     }
 
@@ -306,7 +361,8 @@ impl DiskPoints {
 
     /// Whether [`Self::tidy`] has something to do.
     pub fn is_untidy(&self) -> bool {
-        self.dir.exists() && self.read().is_ok_and(|index| index.unneeded().is_some() || index.points.is_empty())
+        let untidy = |index: Index| index.unneeded().is_some() || index.points.is_empty() || !self.leftovers(&index).is_empty();
+        self.dir.exists() && self.read().is_ok_and(untidy)
     }
 
     /// Put layers together that no point needs apart any more. The machine must not be running.
@@ -335,18 +391,7 @@ impl DiskPoints {
             let _ = fs::remove_dir_all(&self.dir);
             return Ok(());
         }
-        // Left over when something was interrupted.
-        for file in fs::read_dir(&self.dir).map_err(&failed)?.flatten() {
-            let path = file.path();
-            let number = path.file_stem().and_then(|stem| stem.to_str()?.parse::<u32>().ok());
-            let known = |id: u32| match path.extension().is_some_and(|e| e == "dbsnap") {
-                true => index.points.iter().any(|entry| entry.point.id == id),
-                false => index.below.contains_key(&id),
-            };
-            if number.is_some_and(|id| !known(id)) {
-                remove(&path);
-            }
-        }
+        self.leftovers(&index).iter().for_each(|file| remove(file));
         Ok(())
     }
 }
@@ -384,6 +429,12 @@ fn remove(file: &Path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!("{}: {e}", file.display()),
         _ => {}
     }
+}
+
+fn beside(file: &Path, what: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(format!(".{what}"));
+    name.into()
 }
 
 /// Give a file that is never changed a second name, or copy it where that does not work.
@@ -518,6 +569,64 @@ mod tests {
             fs::remove_file(t.suspended()).unwrap();
         }
         assert!(t.points.go_back(99, &t.suspended()).is_err());
+    }
+
+    #[test]
+    fn going_back_fails_without_losing_the_present() {
+        let t = Setup::new("present");
+        t.write(0, "a");
+        fs::write(t.suspended(), "then").unwrap();
+        let first = t.add("first");
+        t.write(0, "b");
+        // A new file, as a suspended machine writes it: the point shares the old one.
+        fs::remove_file(t.suspended()).unwrap();
+        fs::write(t.suspended(), "now").unwrap();
+        let files = t.files();
+        // The new index cannot be written.
+        let block = t.dir.join("disk.img.points/index.json.tmp");
+        fs::create_dir(&block).unwrap();
+        assert!(t.points.go_back(first, &t.suspended()).is_err());
+        fs::remove_dir(&block).unwrap();
+        assert_eq!((t.disk().as_str(), fs::read(t.suspended()).unwrap().as_slice(), t.files()), ("b-----", &b"now"[..], files));
+        t.go_back(first);
+        assert_eq!((t.disk().as_str(), fs::read(t.suspended()).unwrap().as_slice()), ("a-----", &b"then"[..]));
+        assert_eq!(fs::read_dir(&t.dir).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_list_deletes_nothing() {
+        let t = Setup::new("list");
+        t.write(0, "a");
+        let first = t.add("first");
+        t.write(0, "b");
+        t.add("second");
+        t.write(0, "c");
+        let (list, files) = (t.dir.join("disk.img.points/index.json"), t.files());
+        let good = fs::read_to_string(&list).unwrap();
+        let top = good.lines().find(|line| line.contains("\"top\"")).unwrap();
+        let bad = [good.replace(top, "  \"top\": 0,"), good.replace(top, "  \"top\": 77,"), "{}x".into()];
+        for text in bad {
+            fs::write(&list, text).unwrap();
+            assert!(t.points.go_back(first, &t.suspended()).is_err() && t.points.tidy().is_err() && !t.points.is_untidy());
+            assert!(t.points.open(DiskMode::Persistent).is_err());
+            assert_eq!(t.files(), files);
+        }
+        fs::remove_file(&list).unwrap();
+        assert!(t.points.tidy().is_err() && t.points.open(DiskMode::Persistent).is_err());
+        fs::write(&list, good).unwrap();
+        assert_eq!((t.disk().as_str(), t.files()), ("c-----", files));
+        t.go_back(first);
+        assert_eq!(t.disk(), "a-----");
+    }
+
+    #[test]
+    fn half_a_memory_file_is_cleaned_away() {
+        let t = Setup::new("half");
+        t.add("first");
+        let before = t.files();
+        fs::write(t.dir.join("disk.img.points/3.dbsnap.tmp"), "half").unwrap();
+        t.points.tidy().unwrap();
+        assert_eq!(t.files(), before);
     }
 
     #[test]

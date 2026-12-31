@@ -102,7 +102,9 @@ impl Pipeline {
         align_y: alignment::Vertical,
         shaping: Shaping,
         pixels: &mut tiny_skia::PixmapMut<'_>,
-        clip_mask: Option<&tiny_skia::Mask>,
+        clip_mask: &mut tiny_skia::Mask,
+        clip: &mut Rectangle,
+        clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
         let line_height = f32::from(line_height);
@@ -137,6 +139,23 @@ impl Pipeline {
             alignment::Vertical::Top => bounds.y,
             alignment::Vertical::Center => bounds.y - height / 2.0,
             alignment::Vertical::Bottom => bounds.y - height,
+        };
+
+        // With room for letters that are larger than their line.
+        let drawn = Rectangle::new(Point::new(x, y), entry.min_bounds)
+            .expand(f32::from(size))
+            * transformation;
+
+        if !clip_bounds.intersects(&drawn) {
+            return;
+        }
+
+        let clip_mask = if drawn.is_within(&clip_bounds) {
+            None
+        } else {
+            crate::engine::narrow(clip, clip_mask, clip_bounds);
+
+            Some(clip_mask as &_)
         };
 
         draw(

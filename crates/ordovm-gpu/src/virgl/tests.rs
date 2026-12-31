@@ -395,6 +395,39 @@ fn copies_scale_and_flip() {
 }
 
 #[test]
+fn only_what_exists_is_copied() {
+    let Some(mut bench) = Bench::new() else { return };
+    let picture = |target, format, width, height| Description {
+        target,
+        format,
+        bind: 0,
+        width,
+        height,
+        depth: 1,
+        layers: 1,
+        last_level: 0,
+        samples: 0,
+    };
+    // Blocks of 4x4 pixels, pixels as large as those blocks, and a line that claims to be high.
+    let (blocks, large, line) = (picture(2, 105, 16, 16), picture(2, 59, 16, 16), picture(1, RGBA8, 16, 100));
+    for (id, description) in [(20, blocks), (21, large), (22, line)] {
+        assert!(bench.renderer.create_resource(id, description), "{:?}", bench.renderer.problems());
+        bench.renderer.attach_resource(1, id, true);
+    }
+    let copy = |to, from, y| {
+        let mut s = Stream::default();
+        s.add(command::COPY_REGION, 0, &[to, 0, 0, 0, 0, from, 0, 0, y, 0, 4, 1, 1]);
+        s
+    };
+    for (n, (to, from, y)) in [(21, 20, 0), (20, 21, 0), (SCREEN, 21, 0), (SCREEN, 22, 1)].into_iter().enumerate() {
+        assert!(bench.renderer.submit(1, &copy(to, from, y).0));
+        let refused: u64 = bench.renderer.problems().iter().map(|(_, times)| u64::from(*times)).sum();
+        assert_eq!(refused, n as u64 + 1, "{from} to {to}: {:?}", bench.renderer.problems());
+    }
+    assert!(!bench.renderer.create_resource(23, Description { samples: 4, last_level: 2, ..picture(2, RGBA8, 16, 16) }));
+}
+
+#[test]
 fn queries_count_and_a_restore_brings_everything_back() {
     let Some(mut bench) = Bench::new() else { return };
     bench.vertices(&LOW);

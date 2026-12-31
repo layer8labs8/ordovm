@@ -114,11 +114,11 @@ pub fn describe(gl: &Gl) -> Vec<u8> {
         limit(0x919F, 256).max(1), // alignment of buffer textures
         limit(0x8A34, 256).max(1), // alignment of uniform buffers
         0,               // alignment of storage buffers
-        // Capabilities: invariant, texture views, copying between formats, precise, mixed colour
+        // Capabilities: invariant, texture views, precise, mixed colour
         // formats, sRGB control, transfers, copy transfers, depth from zero, filling textures (Mesa 25 forgets
         // which one if it has to do that by itself). Browsers do not work
         // without the ninth: nothing outside of a buffer can be read.
-        (u32::from(gl.integer(CONTEXT_FLAGS) & ROBUST_ACCESS != 0) << 9) | 1 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 15 | 1 << 17 | 1 << 18 | 1 << 26 | 1 << 27 | 1 << 30,
+        (u32::from(gl.integer(CONTEXT_FLAGS) & ROBUST_ACCESS != 0) << 9) | 1 | 1 << 1 | 1 << 4 | 1 << 15 | 1 << 17 | 1 << 18 | 1 << 26 | 1 << 27 | 1 << 30,
     ]);
     w.all(&[0; 8]); // sample positions
     w.u(2048); // vertex stride

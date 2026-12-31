@@ -15,6 +15,8 @@ mod oci_apply;
 mod parcel;
 #[cfg(target_os = "linux")]
 mod host_picture;
+#[cfg(target_os = "linux")]
+mod paste;
 mod screen_frame;
 #[cfg(target_os = "linux")]
 mod ui_dump;
@@ -22,7 +24,7 @@ mod ui_dump;
 mod zram;
 
 use ordovm_proto::{
-    AgentAction, FrameDecoder, GuestRequest, GuestResponse, GuestSystemMetrics, RpcEnvelope,
+    AgentAction, FrameDecoder, GuestRequest, GuestResponse, GuestSystemMetrics, ProtoError, RpcEnvelope,
     TestCaseOutcome,
     TestStatus, write_frame,
 };
@@ -362,6 +364,11 @@ pub fn handle_request(req: GuestRequest, boot_instant: Instant) -> (GuestRespons
                 AgentAction::TapXy { x, y } => {
                     exec_android_input(&["tap", &x.to_string(), &y.to_string()])
                 }
+                #[cfg(target_os = "linux")]
+                AgentAction::TypeText { text } if paste::needed(&text) => match paste::paste_with_a_program(&text) {
+                    Ok(()) => GuestResponse::Ok { message: "pasted".into() },
+                    Err(e) => GuestResponse::Error { code: "PASTE_FAILED".into(), message: e.to_string() },
+                },
                 AgentAction::TypeText { text } => {
                     // `cmd input text` receives argv directly (no shell), interpreting `%s` as space.
                     let escaped = text.replace(' ', "%s");
@@ -679,6 +686,13 @@ fn exec_command_timeout(program: &str, args: &[String], timeout_ms: u64) -> Gues
     match run_capture(program, args, timeout_ms) {
         Ok(out) => {
             let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            // Some characters take more room in an answer than here.
+            let mut room = MOST_IN_AN_ANSWER;
+            let whole = keep(&mut stdout, &mut room) & keep(&mut stderr, &mut room);
+            if !whole || out.stdout.len() == MOST_OUTPUT || out.stderr.len() == MOST_OUTPUT {
+                stderr.push_str(&format!("\n[ordovm-guestd] the output is cut off; it goes on after {} bytes", stdout.len()));
+            }
             let exit_code = if out.timed_out {
                 stderr.push_str(&format!("\n[ordovm-guestd] `{program}` timed out after {timeout_ms} ms"));
                 EXIT_CODE_TIMEOUT
@@ -687,7 +701,7 @@ fn exec_command_timeout(program: &str, args: &[String], timeout_ms: u64) -> Gues
             };
             GuestResponse::ExecResult {
                 exit_code,
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stdout,
                 stderr,
                 duration_ms: t0.elapsed().as_millis() as u64,
             }
@@ -813,6 +827,26 @@ fn power_off() {
     }
 }
 
+#[cfg(target_os = "linux")]
+const ANDROID_REBOOT: &str = "/system/bin/reboot";
+#[cfg(target_os = "linux")]
+const ANDROID_POWER_OFF_ARG: &str = "--android-poweroff";
+
+/// Let the kernel call this program when it is asked to shut down. Android has nothing at the
+/// usual place, so that the kernel would switch off at once, and what was written last is lost.
+/// The host asks the kernel when this agent is busy with a command.
+#[cfg(target_os = "linux")]
+fn shut_android_down_for_the_kernel() {
+    if !std::path::Path::new(ANDROID_REBOOT).exists() {
+        return;
+    }
+    let set = std::env::current_exe()
+        .and_then(|me| fs::write("/proc/sys/kernel/poweroff_cmd", format!("{} {ANDROID_POWER_OFF_ARG}", me.display())));
+    if let Err(e) = set {
+        console_log(&format!("[ordovm-guestd] poweroff_cmd: {e}"));
+    }
+}
+
 /// When a newer guestd is offered on the host share, replace this process with it, so the
 /// host can update the agent without rebuilding the guest disk. Never applies to PID 1.
 #[cfg(target_os = "linux")]
@@ -901,6 +935,63 @@ struct CapturedOutput {
     timed_out: bool,
 }
 
+/// Most that is kept of each output of a program: a picture of this size still fits into an
+/// answer. The memory of the machine would hold more, but nobody could be told.
+const MOST_OUTPUT: usize = ordovm_proto::MAX_FRAME_BYTES / 4 * 3 - 4096;
+
+/// Most that the texts of an answer may take in it.
+const MOST_IN_AN_ANSWER: usize = ordovm_proto::MAX_FRAME_BYTES - (64 << 10);
+
+/// Cut `text` to what fits into `room` as JSON, and take that away. `false` if something was cut.
+fn keep(text: &mut String, room: &mut usize) -> bool {
+    for (at, c) in text.char_indices() {
+        let size = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        };
+        if size > *room {
+            text.truncate(at);
+            return false;
+        }
+        *room -= size;
+    }
+    true
+}
+
+/// What a program has printed so far; `None` once the answer is on its way.
+#[derive(Clone)]
+struct Output(std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+
+impl Default for Output {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new()))))
+    }
+}
+
+impl Output {
+    /// Read until the last program has closed the pipe: one that nobody reads stops them.
+    fn follow(&self, mut pipe: impl Read) {
+        let mut chunk = vec![0; 64 * 1024];
+        loop {
+            let n = match pipe.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            };
+            if let Some(kept) = self.0.lock().unwrap().as_mut() {
+                let room = MOST_OUTPUT.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+
+    fn take(&self) -> Vec<u8> {
+        self.0.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
 /// PIDs spawned by guestd itself. The PID 1 zombie reaper must never reap these,
 /// otherwise `Child::wait` would fail with `ECHILD`.
 static OWN_CHILDREN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -932,18 +1023,19 @@ fn run_capture(program: &str, args: &[String], timeout_ms: u64) -> io::Result<Ca
     };
     let pid = child.id();
 
-    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
-    for (is_stdout, pipe) in [
-        (true, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
-        (false, child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
-    ] {
-        let tx = tx.clone();
+    let pipes = [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    let outputs = [Output::default(), Output::default()];
+    let (tx, rx) = mpsc::channel::<()>();
+    for (pipe, output) in pipes.into_iter().zip(&outputs) {
+        let (tx, output) = (tx.clone(), output.clone());
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            if let Some(pipe) = pipe {
+                output.follow(pipe);
             }
-            let _ = tx.send((is_stdout, buf));
+            let _ = tx.send(());
         });
     }
     drop(tx);
@@ -968,20 +1060,22 @@ fn run_capture(program: &str, args: &[String], timeout_ms: u64) -> io::Result<Ca
 
     // Readers finish once every pipe holder exits; cap the wait in case a daemonized
     // grandchild escaped the process group and still holds a pipe open.
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
+    // What such a program prints later is read, so that it can go on, but not kept.
     let grace = Instant::now() + Duration::from_secs(1);
-    for _ in 0..2 {
-        let remaining = grace.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(remaining) {
-            Ok((true, b)) => stdout = b,
-            Ok((false, b)) => stderr = b,
-            Err(_) => break,
+    for _ in &outputs {
+        if rx.recv_timeout(grace.saturating_duration_since(Instant::now())).is_err() {
+            break;
         }
     }
+    let [stdout, stderr] = outputs.map(|output| output.take());
 
+    // Like a shell: 128 and the number of the signal that ended the program.
+    #[cfg(target_os = "linux")]
+    let ended_by = |s: std::process::ExitStatus| std::os::unix::process::ExitStatusExt::signal(&s).map(|n| 128 + n);
+    #[cfg(not(target_os = "linux"))]
+    let ended_by = |_: std::process::ExitStatus| None;
     Ok(CapturedOutput {
-        code: status.and_then(|s| s.code()),
+        code: status.and_then(|s| s.code().or_else(|| ended_by(s))),
         stdout,
         stderr,
         timed_out,
@@ -1059,7 +1153,7 @@ fn serve_stream<R: Read, W: Write>(reader: &mut R, writer: &mut W, boot_instant:
     let mut decoder = FrameDecoder::new();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        while let Some(frame) = decoder.next_frame::<RpcEnvelope<GuestRequest>>() {
+        while let Some(frame) = decoder.next_frame::<RpcEnvelope<serde_json::Value>>() {
             let env = match frame {
                 Ok(env) => env,
                 Err(e) => {
@@ -1067,12 +1161,21 @@ fn serve_stream<R: Read, W: Write>(reader: &mut R, writer: &mut W, boot_instant:
                     continue;
                 }
             };
-            let (resp, should_shutdown) = handle_request(env.body, boot_instant);
-            let reply = RpcEnvelope {
-                id: env.id,
-                body: resp,
+            let (body, should_shutdown) = match serde_json::from_value(env.body) {
+                Ok(request) => handle_request(request, boot_instant),
+                // A newer host learns at once that this agent cannot do it.
+                Err(e) => (GuestResponse::Error { code: "UNKNOWN_REQUEST".into(), message: e.to_string() }, false),
             };
-            if write_frame(writer, &reply).is_err() || should_shutdown {
+            let reply = RpcEnvelope { id: env.id, body };
+            let written = match write_frame(writer, &reply) {
+                // Nothing of it has been sent.
+                Err(e @ (ProtoError::FrameTooLarge(_) | ProtoError::Json(_))) => {
+                    let body = GuestResponse::Error { code: "REPLY_TOO_LARGE".into(), message: e.to_string() };
+                    write_frame(writer, &RpcEnvelope { id: env.id, body })
+                }
+                written => written,
+            };
+            if written.is_err() || should_shutdown {
                 return;
             }
         }
@@ -1357,9 +1460,25 @@ fn main() {
                 }
                 return;
             }
+            paste::ARG => {
+                if let Err(e) = paste::run() {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--poweroff" => {
                 power_off();
                 return;
+            }
+            ANDROID_POWER_OFF_ARG => {
+                use std::os::unix::process::CommandExt;
+                // SAFETY: a plain system call.
+                unsafe { libc::sync() };
+                let e = Command::new(ANDROID_REBOOT).arg("-p").exec();
+                console_log(&format!("[ordovm-guestd] {ANDROID_REBOOT}: {e}"));
+                // The kernel switches the machine off itself then.
+                std::process::exit(1);
             }
             _ => {}
         }
@@ -1376,6 +1495,7 @@ fn main() {
         // devtmpfs nodes for `virtio-input`. Recreate them atomically with 0666 so Android's
         // EventHub immediately binds our hardware touchscreen.
         ensure_virtio_input_nodes();
+        shut_android_down_for_the_kernel();
         screen_frame::start_hwc_stream();
         android_power::follow();
         let mem_kib = read_live_metrics().mem_total_kb;
@@ -1580,5 +1700,51 @@ INSTRUMENTATION_STATUS_CODE: -1\n";
         let (crashes, anrs) = scan_logcat_anomalies(&logs);
         assert!(crashes.is_empty());
         assert!(anrs.is_empty());
+    }
+
+    /// Answers of the agent to `requests`, one after the other.
+    #[cfg(target_os = "linux")]
+    fn answers_to(requests: &[serde_json::Value]) -> Vec<GuestResponse> {
+        let mut input = Vec::new();
+        for (id, body) in requests.iter().enumerate() {
+            write_frame(&mut input, &RpcEnvelope { id: id as u64, body }).unwrap();
+        }
+        let mut output = Vec::new();
+        serve_stream(&mut io::Cursor::new(input), &mut output, Instant::now());
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&output);
+        std::iter::from_fn(|| decoder.next_frame::<RpcEnvelope<GuestResponse>>()).map(|a| a.unwrap().body).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shell(command: &str) -> serde_json::Value {
+        serde_json::json!({ "type": "exec", "program": "sh", "args": ["-c", command], "timeout_ms": 20_000 })
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn every_request_gets_an_answer() {
+        let ping = serde_json::json!({ "type": "ping", "seq": 7 });
+        let newer = serde_json::json!({ "type": "of_a_newer_host", "x": 1 });
+        let all = answers_to(&[shell("head -c 3000000 /dev/zero"), newer, shell("kill -SEGV $$"), shell("echo said; sleep 3 &"), ping]);
+        assert!(matches!(&all[0], GuestResponse::ExecResult { exit_code: 0, stdout, stderr, .. }
+            if stdout.len() > 2_700_000 && stdout.len() < 3_000_000 && stderr.contains("cut off")));
+        assert!(matches!(&all[1], GuestResponse::Error { code, .. } if code == "UNKNOWN_REQUEST"));
+        assert!(matches!(&all[2], GuestResponse::ExecResult { exit_code: 139, .. }));
+        assert!(matches!(&all[3], GuestResponse::ExecResult { stdout, .. } if stdout == "said\n"));
+        assert!(matches!(&all[4], GuestResponse::Pong { seq: 7, .. }));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_in_the_background_does_not_fill_the_memory() {
+        let peak = || -> u64 {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            status.lines().find_map(|l| l.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.parse().ok()).unwrap()
+        };
+        answers_to(&[shell("timeout 3 yes &")]);
+        let before = peak();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(peak() - before < 200 << 10, "{} KiB more", peak() - before);
     }
 }

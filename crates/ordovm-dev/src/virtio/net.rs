@@ -5,7 +5,6 @@ use crate::virtio::mmio::{DeviceState, VirtioDevice};
 use crate::virtio::nat::{NatEngine, NetSimConfig, NetStats, PortForwardSpec};
 use crate::virtio::queue::VirtQueue;
 use ordovm_mem::GuestMemory;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const VIRTIO_ID_NET: u32 = 1;
@@ -41,7 +40,6 @@ impl NetHandle {
 pub struct VirtioNet {
     mac: [u8; 6],
     nat: Arc<NatEngine>,
-    tx_captured: VecDeque<Vec<u8>>,
     queue_sizes: [u16; 2],
 }
 
@@ -58,7 +56,6 @@ impl VirtioNet {
         Self {
             mac,
             nat: Arc::new(NatEngine::new(mac, sim, wake_cb)),
-            tx_captured: VecDeque::new(),
             queue_sizes: [256, 256],
         }
     }
@@ -79,10 +76,6 @@ impl VirtioNet {
 
     pub fn push_rx_ethernet_frame(&mut self, frame: Vec<u8>) {
         self.nat.push_rx_raw(frame);
-    }
-
-    pub fn pop_tx_ethernet_frame(&mut self) -> Option<Vec<u8>> {
-        self.tx_captured.pop_front()
     }
 
     fn pump_rx(&mut self, rx_queue: &mut VirtQueue, mem: &GuestMemory) -> bool {
@@ -113,7 +106,6 @@ impl VirtioDevice for VirtioNet {
 
     fn restore_state(&mut self, _state: &DeviceState, _mem: &GuestMemory) {
         self.nat.reset_flows();
-        self.tx_captured.clear();
     }
 
     fn features(&self) -> u64 {
@@ -142,11 +134,7 @@ impl VirtioDevice for VirtioNet {
                 while let Some(chain) = queue.pop(mem) {
                     if let Some(raw) = chain.read_all(mem) {
                         if raw.len() > VIRTIO_NET_HDR_LEN {
-                            let eth = &raw[VIRTIO_NET_HDR_LEN..];
-                            self.nat.handle_guest_tx(eth);
-                            if self.tx_captured.len() < 256 {
-                                self.tx_captured.push_back(eth.to_vec());
-                            }
+                            self.nat.handle_guest_tx(&raw[VIRTIO_NET_HDR_LEN..]);
                         }
                     }
                     queue.add_used(mem, chain.head_index, 0);

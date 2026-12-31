@@ -379,6 +379,7 @@ mod tests {
     use super::*;
     use crate::virtio::gpu::VirtioGpu;
     use crate::virtio::mmio::VirtioDevice;
+    use crate::virtio::queue::VIRTIO_F_INDIRECT_DESC;
 
     const DESCRIPTORS: u64 = 0x1000;
     const AVAILABLE: u64 = 0x2000;
@@ -452,7 +453,7 @@ mod tests {
     #[test]
     fn a_guest_draws_and_goes_on_after_a_restore() {
         let Some(mut g) = Guest::new() else { return };
-        assert_eq!(g.device.features(), 1);
+        assert_eq!(g.device.features(), VIRTIO_F_INDIRECT_DESC | 1);
         let info = g.ask(CMD_GET_CAPSET_INFO, 0, &[1, 0]);
         assert_eq!(info[0], RESP_OK_CAPSET_INFO);
         assert_eq!(info[6..8], [2, 2]);

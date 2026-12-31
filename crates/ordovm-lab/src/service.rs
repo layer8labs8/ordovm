@@ -8,6 +8,7 @@ use ordovm_ai::server::{HttpAuth, HttpHandler, dispatch_http, generate_api_token
 use ordovm_ai::{ActivityLog, AgentRuntime, LiveAgentSession, RecordingRuntime, SharedRuntime};
 use ordovm_android::devices::{DeviceLock, boot_device};
 use ordovm_dev::cmos::ResetSignal;
+use ordovm_vmm::PowerButton;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -36,8 +37,10 @@ pub enum Screen {
 
 /// What keeps a device running.
 pub trait Machine: Send + Sync + 'static {
-    /// Shut the device down; returns when it is off.
-    fn stop(&self) {}
+    /// Shut the device down; returns when it is off. An error if its power had to be cut.
+    fn stop(&self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Keep the state of the device in a file, from which the next boot goes on, and end it.
     /// If that fails, the device runs on.
@@ -53,7 +56,7 @@ pub trait Machine: Send + Sync + 'static {
 
     /// End the device at once, as if its power were cut; what it is now is not needed any more.
     fn cut_power(&self) {
-        self.stop();
+        let _ = self.stop();
     }
 
     /// `true` once the system on the device has shut itself down.
@@ -95,6 +98,14 @@ pub struct ProcessBooter {
 
 /// How the process of a device ends when the system on the device wants to start again.
 const RESTART: i32 = 75;
+/// And when that system did not shut down.
+const POWER_CUT: i32 = 76;
+
+/// What whoever stops a machine is told then.
+pub(crate) const DID_NOT_SHUT_DOWN: &str = "it did not shut down in time, so its power was cut; what it had not written to its disk is lost";
+
+/// How long to wait for a command that runs in the machine before it is shut down without the agent.
+pub(crate) const PATIENCE_WITH_COMMANDS: Duration = Duration::from_secs(5);
 
 struct DeviceProcess {
     name: String,
@@ -109,25 +120,30 @@ impl DeviceProcess {
 }
 
 impl Machine for DeviceProcess {
-    fn stop(&self) {
+    fn stop(&self) -> Result<(), String> {
         let _ = self.client.shut_down();
         let mut child = self.child();
         // More than the longest that a machine in it waits for its system.
-        let deadline = Instant::now() + Duration::from_secs(130);
-        while matches!(child.try_wait(), Ok(None)) {
-            if Instant::now() > deadline {
-                tracing::warn!("device process {} hangs; ending it", child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
+        let deadline = Instant::now() + Duration::from_secs(155);
+        loop {
+            match child.try_wait() {
+                Ok(None) if Instant::now() > deadline => {
+                    tracing::warn!("device process {} hangs; ending it", child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(DID_NOT_SHUT_DOWN.into());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(Some(status)) if status.code() == Some(POWER_CUT) => return Err(DID_NOT_SHUT_DOWN.into()),
+                _ => return Ok(()),
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     fn suspend(&self) -> Result<(), String> {
         self.client.suspend(&self.name).map_err(|e| e.to_string())?;
-        self.stop();
+        // The state is in its file already.
+        let _ = self.stop();
         Ok(())
     }
 
@@ -158,7 +174,7 @@ impl Machine for DeviceProcess {
 impl Drop for DeviceProcess {
     fn drop(&mut self) {
         if self.alive() {
-            self.stop();
+            let _ = self.stop();
         }
     }
 }
@@ -215,15 +231,17 @@ struct AndroidBooter;
 struct AndroidMachine {
     runtime: Mutex<Option<SharedRuntime>>,
     off: ResetSignal,
+    power_button: PowerButton,
     /// Where its state is kept when it is suspended; `None` if it forgets its changes anyway.
     state: Option<PathBuf>,
     _lock: DeviceLock,
 }
 
 impl Machine for AndroidMachine {
-    fn stop(&self) {
-        if let Some(runtime) = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            power_off(runtime, &self.off);
+    fn stop(&self) -> Result<(), String> {
+        match self.runtime.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(runtime) => power_off(&runtime, &self.off, &self.power_button),
+            None => Ok(()),
         }
     }
 
@@ -284,7 +302,7 @@ impl Booter for AndroidBooter {
             Some(ordovm_vmm::paths::guestd()),
         )
         .map_err(|e| e.to_string())?;
-        let off = device.vm.off_signal();
+        let (off, power_button) = (device.vm.off_signal(), device.vm.power_button());
         let state = (!device.spec.ai_testing).then(|| store.suspend_path(name));
         let session = LiveAgentSession::new_android_with_snapshot(device.vm, device.base_snapshot)
             .map_err(|e| e.to_string())?
@@ -297,7 +315,7 @@ impl Booter for AndroidBooter {
             screen,
             quickboot: device.restored_from_quickboot,
             snapshot_bytes,
-            machine: Box::new(AndroidMachine { runtime: Mutex::new(Some(runtime)), off, state, _lock: device.lock }),
+            machine: Box::new(AndroidMachine { runtime: Mutex::new(Some(runtime)), off, power_button, state, _lock: device.lock }),
         })
     }
 }
@@ -318,15 +336,15 @@ pub fn serve_device(key: &str) -> io::Result<()> {
         idle_exit: None,
         publish: false,
     };
-    let restart = run(options, |info| {
+    let code = run(options, |info| {
         let info = info.clone();
         std::thread::spawn(move || {
             let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
             let _ = LabClient::from_info(info).shut_down();
         });
     })?;
-    if restart {
-        std::process::exit(RESTART);
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }
@@ -355,6 +373,8 @@ struct SlotState {
     /// Agent calls go through this one, which records them.
     agent: Option<SharedRuntime>,
     stop_wanted: bool,
+    /// Its system did not shut down when it was stopped.
+    power_cut: bool,
     /// It is being suspended, or that is what it went on from.
     suspending: bool,
     resumed: bool,
@@ -581,6 +601,7 @@ impl Lab {
                     booted: None,
                     agent: None,
                     stop_wanted: false,
+                    power_cut: false,
                     suspending: false,
                     resumed: false,
                 }),
@@ -658,12 +679,20 @@ impl Lab {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        (200, json!({ "ok": true }))
+        match slot.lock().power_cut {
+            true => error(500, format!("`{name}` is off, but {DID_NOT_SHUT_DOWN}")),
+            false => (200, json!({ "ok": true })),
+        }
     }
 
     /// Shut a running device down. Queued and booting ones notice `stop_wanted` themselves.
     fn shut_down(self: &Arc<Self>, name: &str, slot: &Slot) {
-        self.end(name, slot, |machine| machine.stop());
+        self.end(name, slot, |machine| {
+            if let Err(e) = machine.stop() {
+                tracing::warn!("`{name}`: {e}");
+                slot.lock().power_cut = true;
+            }
+        });
     }
 
     fn end(self: &Arc<Self>, name: &str, slot: &Slot, how: impl FnOnce(&dyn Machine)) {
@@ -879,17 +908,26 @@ fn wait_for_requests(booted: Arc<Booted>) {
 }
 
 /// Flush the disk and power Android off, returning as soon as that is done.
-fn power_off(mut rt: SharedRuntime, off: &ResetSignal) {
+fn power_off(rt: &SharedRuntime, off: &ResetSignal, power_button: &PowerButton) -> Result<(), String> {
     if off.is_triggered() {
-        return;
+        return Ok(());
     }
-    let _ = rt.exec("sync", &[], 20_000);
-    let _ = rt.exec("sh", &["-c".into(), "(sleep 0.2; reboot -p) >/dev/null 2>&1 &".into()], 5_000);
-    // The agent ends the apps and closes the disk first.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !off.is_triggered() && Instant::now() < deadline {
+    if let Some(mut rt) = rt.lock_within(PATIENCE_WITH_COMMANDS) {
+        let _ = rt.exec("sync", &[], 20_000);
+        let _ = rt.exec("sh", &["-c".into(), "(sleep 0.2; reboot -p) >/dev/null 2>&1 &".into()], 5_000);
+    } else {
+        tracing::warn!("the agent is busy, so the kernel shuts Android down");
+        power_button.shut_down();
+    }
+    // Android ends the apps and closes the disk first.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !off.is_triggered() {
+        if Instant::now() >= deadline {
+            return Err(DID_NOT_SHUT_DOWN.into());
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
+    Ok(())
 }
 
 /// HTTP routes of a [`Lab`].
@@ -1015,8 +1053,8 @@ pub fn serve(options: ServeOptions, ready: impl FnOnce(&LabInfo)) -> io::Result<
     run(options, ready).map(|_| ())
 }
 
-/// Returns whether it ended because the only device wants to start again.
-fn run(options: ServeOptions, ready: impl FnOnce(&LabInfo)) -> io::Result<bool> {
+/// Returns how the process of the only device is to end.
+fn run(options: ServeOptions, ready: impl FnOnce(&LabInfo)) -> io::Result<i32> {
     let _lock = take_lock(&options.dir)?;
     let listener = TcpListener::bind(("127.0.0.1", options.port))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
@@ -1089,5 +1127,10 @@ fn run(options: ServeOptions, ready: impl FnOnce(&LabInfo)) -> io::Result<bool> 
     let result = serve_handler_until(listener, Arc::new(Routes(lab.clone())), HttpAuth::with_token(info.token), stop);
     lab.stop_all();
     let _ = fs::remove_file(info_path);
-    result.map(|()| restart.load(Ordering::Acquire))
+    let power_cut = lab.slots().values().any(|slot| slot.lock().power_cut);
+    result.map(|()| match restart.load(Ordering::Acquire) {
+        true => RESTART,
+        false if power_cut => POWER_CUT,
+        false => 0,
+    })
 }

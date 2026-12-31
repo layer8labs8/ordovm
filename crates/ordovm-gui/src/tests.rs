@@ -1327,3 +1327,54 @@ fn the_main_window_stays_above_the_taskbar() {
         assert!(size.height == MANAGER_MIN.height || corner.y + size.height + 40.0 <= free[1] + free[3], "{corner:?}");
     }
 }
+
+#[test]
+fn a_double_click_removes_one_port_at_most() {
+    let lab = Setup::new("ports-twice", &["phone"]);
+    lab.make_vm("box");
+    let mut app = lab.app();
+    let manager = app.manager;
+    let _ = app.update(Message::EditDevice("vm:box".into()));
+    click(&mut app, manager, "Add a port");
+    // The first `×` closes a tab.
+    app.tabs.clear();
+    // Both clicks are for the same picture of the window.
+    let mut ui = simulator(app.view(manager));
+    ui.click("×").unwrap();
+    let _ = ui.simulate(left_click());
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert_eq!(messages.len(), 2);
+    for message in messages {
+        let _ = app.update(message);
+    }
+    for input in [linux::FormInput::PortOutside(5, "1".into()), linux::FormInput::PortInside(5, "1".into())] {
+        let _ = app.update(Message::VmForm(input));
+    }
+    assert!(app.vm_form.as_ref().unwrap().ports.is_empty());
+}
+
+#[test]
+fn a_double_click_does_not_answer_the_question_about_a_restore_point() {
+    let lab = Setup::new("points-twice", &["phone"]);
+    lab.store().add_point("phone", "the only good state").unwrap();
+    let mut app = lab.app();
+    let manager = app.manager;
+    let _ = app.update(Message::Select("phone".into()));
+    for button in ["Remove", "Restore"] {
+        let size = (1060.0, 680.0);
+        let place = iced_test::Simulator::with_size(look::settings(), size, app.view(manager)).find(button).unwrap().bounds().center();
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let mut ui = iced_test::Simulator::with_size(look::settings(), size, app.view(manager));
+            ui.point_at(place);
+            let _ = ui.simulate(left_click());
+            for message in ui.into_messages().collect::<Vec<_>>() {
+                asked.push(format!("{message:?}"));
+                let _ = app.update(message);
+            }
+        }
+        assert!(!asked.is_empty() && !asked.iter().any(|m| m.contains("Confirm")), "{asked:?}");
+        let _ = app.update(Message::Points(points::PointMessage::Cancel));
+    }
+    assert_eq!(lab.store().list_points("phone").unwrap().points.len(), 1);
+}

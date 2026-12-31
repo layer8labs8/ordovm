@@ -119,7 +119,7 @@ pub fn dispatch_http(
                 Err(e) => return (400, json!({ "error": format!("invalid shell JSON: {e}") })),
             };
             let args = ["-c".to_string(), req.command];
-            match runtime.exec("sh", &args, req.timeout_ms.unwrap_or(30_000)) {
+            match runtime.exec("sh", &args, command_time(req.timeout_ms)) {
                 Ok((exit_code, stdout, stderr)) => (
                     200,
                     json!({ "exit_code": exit_code, "stdout": stdout, "stderr": stderr }),
@@ -159,6 +159,17 @@ const MAX_HEADER_LINES: usize = 64;
 const MAX_LINE_BYTES: u64 = 8 * 1024;
 /// Socket read/write timeout so idle or slow clients cannot pin threads forever.
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Milliseconds that a command may take: nobody waits longer for the answer, and nothing else can
+/// be asked of the machine meanwhile. For the agent in the machine 0 would be without end.
+pub(crate) fn command_time(wanted: Option<u64>) -> u64 {
+    const MOST: u64 = 165_000;
+    match wanted {
+        None => 30_000,
+        Some(0) => MOST,
+        Some(ms) => ms.min(MOST),
+    }
+}
 /// Upper bound on concurrently handled connections.
 const MAX_CONNECTIONS: usize = 32;
 

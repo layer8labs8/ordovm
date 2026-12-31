@@ -1,7 +1,7 @@
 //! Linux VMs of `ordovm vm` in the lab: they run like Android devices, with a text console
 //! instead of a screen, or with both when they have a graphical desktop.
 
-use crate::service::{Booted, Booter, Machine, Screen, add_point, check_memory, suspend};
+use crate::service::{Booted, Booter, DID_NOT_SHUT_DOWN, Machine, PATIENCE_WITH_COMMANDS, Screen, add_point, check_memory, suspend};
 use crate::watch::{Frames, Live};
 use crate::{Machines, watch};
 use ordovm_ai::{AgentRuntime, LiveAgentSession, SharedRuntime};
@@ -66,20 +66,23 @@ struct LinuxMachine {
 }
 
 impl Machine for LinuxMachine {
-    fn stop(&self) {
-        let Some(mut runtime) = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    fn stop(&self) -> Result<(), String> {
+        let Some(runtime) = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(()) };
         if self.off.is_triggered() {
-            return;
+            return Ok(());
         }
         let mut patience = Duration::from_secs(10);
         let mut press = None;
-        let told = self.has_agent && match runtime.exec("sh", &["-c".into(), POWER_OFF.into()], 20_000) {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::warn!("the agent does not answer, so the power button shuts Linux down: {e}");
-                false
-            }
-        };
+        // It does one thing after the other, and a command can take minutes.
+        let agent = self.has_agent.then(|| runtime.lock_within(PATIENCE_WITH_COMMANDS));
+        let answer = agent.map(|agent| match agent {
+            Some(mut agent) => agent.exec("sh", &["-c".into(), POWER_OFF.into()], 20_000).map(drop).map_err(|e| e.to_string()),
+            None => Err("it is busy with a command".into()),
+        });
+        if let Some(Err(e)) = &answer {
+            tracing::warn!("the agent does not answer, so the power button shuts Linux down: {e}");
+        }
+        let told = matches!(answer, Some(Ok(())));
         if !told && !self.off.is_triggered() {
             // It stops its services first, and may give each of them 90 seconds. An installer often
             // does not listen at all.
@@ -93,6 +96,10 @@ impl Machine for LinuxMachine {
                 self.power_button.press();
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        match self.off.is_triggered() || self.installer {
+            true => Ok(()),
+            false => Err(DID_NOT_SHUT_DOWN.into()),
         }
     }
 
@@ -404,7 +411,7 @@ mod tests {
             let (_, repairs, _) = booted.runtime.exec("sh", &["-c".into(), command], 10_000).unwrap();
             std::thread::sleep(Duration::from_millis(300));
             let begin = Instant::now();
-            booted.machine.stop();
+            booted.machine.stop().unwrap();
             runs.push((start, repairs.trim().to_string(), booted.machine.turned_off(), begin.elapsed()));
         }
         // A larger disk, and a copy that is another computer.
@@ -417,7 +424,7 @@ mod tests {
             let mut booted = LinuxBooter.boot(&machines, &key(name)).unwrap();
             let command = "df -m / | tail -1 | awk '{print $2}'; dmesg | grep -cE 'EXT4-fs (error|warning)'; ls /root/open";
             systems.push(booted.runtime.exec("sh", &["-c".into(), command.into()], 10_000).unwrap().1);
-            booted.machine.stop();
+            booted.machine.stop().unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
         for system in &systems {
@@ -455,7 +462,7 @@ mod tests {
         console.send(b"rc-service acpid start; echo rea''dy $(mount | grep -c ^/dev/sr0) $(cat /sys/class/rtc/rtc0/name)\r");
         says("\r\nready 1 rtc_cmos");
         let begin = Instant::now();
-        booted.machine.stop();
+        booted.machine.stop().unwrap();
         assert!(booted.machine.turned_off() && begin.elapsed() < Duration::from_secs(15), "{:?}", begin.elapsed());
         drop(booted);
         let _ = std::fs::remove_dir_all(&dir);

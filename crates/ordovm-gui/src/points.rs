@@ -198,10 +198,12 @@ impl App {
             // It takes the place of the buttons that were pressed, which is certainly visible.
             if let Some((question, yes)) = question {
                 let confirm = steady.then_some(Message::Points(PointMessage::Confirm));
+                // At the other end than the button that was pressed: the second click of a double
+                // click must not be the answer.
                 let question = row![
+                    button(text(yes).size(13)).style(look::danger_button).on_press_maybe(confirm),
                     text(question).size(13).width(Length::Fill),
                     button(text("Cancel").size(13)).style(look::plain_button).on_press(Message::Points(PointMessage::Cancel)),
-                    button(text(yes).size(13)).style(look::danger_button).on_press_maybe(confirm),
                 ];
                 page = page.push(container(question.spacing(8).align_y(Alignment::Center)).padding(10).style(look::alert));
             } else {

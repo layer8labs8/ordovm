@@ -12,6 +12,15 @@ use std::time::{Duration, Instant};
 
 /// Memory for the installation; the VM itself may have less later.
 const SETUP_RAM_MIB: usize = 1024;
+/// Users and groups that Debian, Ubuntu and Fedora have from the beginning, or get with the packages.
+/// `useradd` refuses the groups, and the users have no home and no shell.
+const TAKEN: &[&str] = &[
+    "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy", "www-data", "backup", "list",
+    "irc", "nobody", "nogroup", "adm", "tty", "disk", "kmem", "dialout", "fax", "voice", "cdrom", "floppy", "tape", "sudo", "wheel",
+    "audio", "dip", "operator", "src", "shadow", "utmp", "video", "sasl", "plugdev", "staff", "users", "input", "render", "kvm",
+    "sgx", "clock", "crontab", "messagebus", "dbus", "sshd", "polkitd", "lightdm", "pulse", "pulse-access", "avahi", "rtkit",
+    "geoclue", "tss", "halt", "shutdown", "ftp", "lock", "mem", "nopasswdlogin", "netdev", "bluetooth", "scanner", "ssl-cert",
+];
 /// Without any news for so long, the installation is taken for dead.
 const PATIENCE: Duration = Duration::from_secs(180);
 pub const DEFAULT_USER: &str = "user";
@@ -121,6 +130,9 @@ impl LinuxSetup {
         if !first || self.user.len() > 32 || !self.user.chars().all(letters) || self.user == "root" {
             return Err(format!("`{}` cannot be a user: use a-z, 0-9, - and _, a letter first", self.user));
         }
+        if TAKEN.contains(&self.user.as_str()) || self.user.starts_with("systemd-") {
+            return Err(format!("Linux needs the name `{}` for itself; choose another one", self.user));
+        }
         let zone = |c: char| c.is_ascii_alphanumeric() || "/_+-".contains(c);
         if self.time_zone.as_ref().is_some_and(|z| !z.chars().all(zone)) {
             return Err("a time zone looks like `Asia/Baku`".into());
@@ -130,6 +142,15 @@ impl LinuxSetup {
         }
         if self.ssh_keys.contains("PRIVATE KEY") {
             return Err("this is a private key; SSH needs the public one, which ends with `.pub`".into());
+        }
+        let of_ssh = |line: &str| {
+            let mut words = line.split_whitespace().skip_while(|w| !["ssh-", "ecdsa-", "sk-"].iter().any(|kind| w.starts_with(kind)));
+            words.next().is_some() && words.next().is_some_and(|key| key.starts_with("AAAA"))
+        };
+        let lines = self.ssh_keys.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+        if let Some(line) = lines.into_iter().find(|line| !of_ssh(line)) {
+            let begin: String = line.chars().take(40).collect();
+            return Err(format!("this is no public key of SSH: `{begin}`; it looks like `ssh-ed25519 AAAA…` (PuTTYgen shows it at the top)"));
         }
         Ok(())
     }
@@ -141,12 +162,38 @@ impl LinuxSetup {
              ORDOVM_KEYBOARD={}\n{LINUX_SETUP_SCRIPT}",
             quoted(&self.user),
             quoted(host_name),
-            quoted(self.time_zone.as_deref().unwrap_or("Etc/UTC")),
+            quoted(present_name(self.time_zone.as_deref().unwrap_or("Etc/UTC"))),
             quoted(&self.ssh_keys),
             u8::from(self.desktop.is_some()),
             quoted(&self.keyboard),
         )
     }
+}
+
+/// Windows (ICU) goes on using the old names of some time zones. Since Ubuntu 24.04 and Debian 13
+/// those are in a package of their own, `tzdata-legacy`, and the clock would stay at UTC.
+fn present_name(zone: &str) -> &str {
+    const RENAMED: [(&str, &str); 18] = [
+        ("Africa/Asmera", "Africa/Asmara"),
+        ("America/Buenos_Aires", "America/Argentina/Buenos_Aires"),
+        ("America/Catamarca", "America/Argentina/Catamarca"),
+        ("America/Cordoba", "America/Argentina/Cordoba"),
+        ("America/Godthab", "America/Nuuk"),
+        ("America/Indianapolis", "America/Indiana/Indianapolis"),
+        ("America/Jujuy", "America/Argentina/Jujuy"),
+        ("America/Louisville", "America/Kentucky/Louisville"),
+        ("America/Mendoza", "America/Argentina/Mendoza"),
+        ("Asia/Calcutta", "Asia/Kolkata"),
+        ("Asia/Katmandu", "Asia/Kathmandu"),
+        ("Asia/Rangoon", "Asia/Yangon"),
+        ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
+        ("Atlantic/Faeroe", "Atlantic/Faroe"),
+        ("Europe/Kiev", "Europe/Kyiv"),
+        ("Pacific/Enderbury", "Pacific/Kanton"),
+        ("Pacific/Ponape", "Pacific/Pohnpei"),
+        ("Pacific/Truk", "Pacific/Chuuk"),
+    ];
+    RENAMED.iter().find(|(old, _)| *old == zone).map_or(zone, |(_, new)| new)
 }
 
 /// A name that Linux takes for a computer.
@@ -411,6 +458,28 @@ mod tests {
     fn this_computer_knows_its_time_zone() {
         if cfg!(windows) {
             assert!(host_time_zone().is_some_and(|z| z.contains('/')), "{:?}", host_time_zone());
+        }
+    }
+
+    #[test]
+    fn old_names_of_time_zones_are_replaced() {
+        let zone = |z: &str| LinuxSetup { time_zone: Some(z.into()), ..Default::default() }.script("a");
+        assert!(zone("Asia/Calcutta").contains("ORDOVM_TIMEZONE='Asia/Kolkata'"));
+        assert!(zone("Europe/Kiev").contains("ORDOVM_TIMEZONE='Europe/Kyiv'"));
+        assert!(zone("Asia/Baku").contains("ORDOVM_TIMEZONE='Asia/Baku'"));
+    }
+
+    #[test]
+    fn names_of_the_system_and_other_files_are_refused() {
+        for user in ["sudo", "mail", "games", "staff", "systemd-network"] {
+            assert!(LinuxSetup { user: user.into(), ..Default::default() }.check().unwrap_err().contains("choose another"));
+        }
+        let keys = |keys: &str| LinuxSetup { ssh_keys: keys.into(), ..Default::default() }.check();
+        for good in ["", "ssh-ed25519 AAAAC3 me@pc\r\necdsa-sha2-nistp256 AAAAE2 b\n", "# mine\nno-pty ssh-rsa AAAAB3 it's me"] {
+            assert_eq!(keys(good), Ok(()), "{good}");
+        }
+        for bad in ["hello", "ssh-rsa", "---- BEGIN SSH2 PUBLIC KEY ----\nComment: x\nAAAAB3"] {
+            assert!(keys(bad).is_err(), "{bad}");
         }
     }
 }

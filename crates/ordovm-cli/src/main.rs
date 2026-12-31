@@ -36,7 +36,7 @@ use ordovm_mem::layout;
 use ordovm_proto::{GuestRequest, GuestResponse};
 use ordovm_snap::VmSnapshot;
 use ordovm_vmm::linux_setup::{DEFAULT_USER, DESKTOP_DISK_MIB, DESKTOP_RAM_MIB, LinuxSetup, NewVm};
-use ordovm_vmm::manager::{DesktopSpec, ManagedVmSpec, SharedDirSpec, VmManager, installer_needs};
+use ordovm_vmm::manager::{DesktopSpec, DiskLock, ManagedVmSpec, SharedDirSpec, VmManager, installer_needs};
 use ordovm_vmm::paths;
 use ordovm_vmm::raw_console::set_console_title;
 use ordovm_vmm::{
@@ -804,6 +804,14 @@ fn exec_with_agent(mut vm: MicroVm, command: &str, timeout: Duration) -> Result<
 
 fn load_managed_kernel(vm: &mut MicroVm, spec: &ManagedVmSpec) -> Result<()> {
     spec.load_kernel(vm).map(|_| ()).map_err(anyhow::Error::msg)
+}
+
+/// A disk that is there already may be the only copy of a machine.
+fn refuse_to_replace(path: &Path) -> Result<()> {
+    if path.exists() {
+        bail!("{} exists already and is left as it is; choose another name, or delete it first", path.display());
+    }
+    Ok(())
 }
 
 /// `1280x800`
@@ -1657,7 +1665,11 @@ fn main() -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
 
             let mut disks = Vec::new();
+            let mut _disk_lock = None;
             if let Some(d) = disk {
+                if mode == DiskMode::Persistent {
+                    _disk_lock = DiskLock::new(&d).map_err(anyhow::Error::msg)?;
+                }
                 disks.push(DiskSource::FileMode {
                     path: d,
                     mode,
@@ -1768,6 +1780,7 @@ fn main() -> Result<()> {
 
         Cmd::Disk { action } => match action {
             DiskCmd::Create { path, size_mib } => {
+                refuse_to_replace(&path)?;
                 let bytes = create_raw_disk_file(&path, size_mib)?;
                 println!("=== OrdoVM Virtual Disk Created ===");
                 println!("Path    : {}", path.display());
@@ -1779,6 +1792,7 @@ fn main() -> Result<()> {
                 kernel,
                 size_mib,
             } => {
+                refuse_to_replace(&path)?;
                 println!(
                     "Provisioning persistent ext4 rootfs disk {} ({} MiB) from {} ...",
                     path.display(),
@@ -2258,12 +2272,24 @@ fn main() -> Result<()> {
                             .map_err(|e| anyhow::anyhow!(e))?;
                         println!("=== Imported Raw/ext4 Disk VM Ready ===");
                         println!("Name : {} ({} vCPU, {} MiB RAM, root=/dev/vda)", spec.name, spec.vcpus, spec.ram_mib);
+                        if spec.installed {
+                            mgr.change(&name, |spec| spec.desktop = desktop).map_err(anyhow::Error::msg)?;
+                            println!("It starts with the kernel and the settings that its own system has on this disk.");
+                        }
+                        println!("The machine works on this file itself, not on a copy: keep it where it is.");
                     } else if lower.ends_with(".iso") {
                         let vm = NewVm { name, vcpus: cpus, ram_mib: ram, kernel, disk_mib, shared_dirs: shares, net: net_sim };
                         let spec = mgr.create_from_iso(vm, &file, desktop).map_err(anyhow::Error::msg)?;
                         println!("=== VM With an Installer Ready ===");
                         println!("Name : {} ({} vCPU, {} MiB RAM)", spec.name, spec.vcpus, spec.ram_mib);
                         println!("Start it and install the system to /dev/vda. It starts from its disk after that.");
+                    } else if [".vmdk", ".vdi", ".vhd", ".vhdx", ".qcow2", ".ova", ".vmx"].iter().any(|end| lower.ends_with(end)) {
+                        bail!(
+                            "{} is a machine of another program. OrdoVM reads plain disks (.img): make one with \
+                             `qemu-img convert -O raw <disk> {name}.img`, then `ordovm vm import {name} --file {name}.img`. \
+                             Only Linux starts in OrdoVM, not Windows",
+                            file.display()
+                        );
                     } else {
                         bail!("unsupported file type '{}'. Supported: .tar.gz, .tgz, .tar, .cpio.gz, .img, .raw, .iso", file.display());
                     }
@@ -2882,6 +2908,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_that_is_there_is_not_replaced() {
+        let path = std::env::temp_dir().join(format!("ordovm-cli-disk-{}", std::process::id()));
+        refuse_to_replace(&path).unwrap();
+        fs::write(&path, "a machine").unwrap();
+        let refused = refuse_to_replace(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("exists already"));
+    }
 
     #[test]
     fn cli_parses_disk_modes_and_rejects_unknown() {

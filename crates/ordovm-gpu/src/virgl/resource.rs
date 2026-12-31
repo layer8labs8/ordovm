@@ -198,9 +198,16 @@ pub fn unpack_target(target: u32, samples: u32) -> Option<u32> {
 }
 
 impl Resource {
-    pub fn new(gl: &Rc<Gl>, d: Description) -> Result<Self, String> {
+    pub fn new(gl: &Rc<Gl>, mut d: Description) -> Result<Self, String> {
         if d.target == 0 && d.last_level != 0 {
             return Err(format!("a buffer with {} smaller ones", d.last_level));
+        }
+        // What the texture does not have must not be in its description: regions are checked with it.
+        if d.samples > 1 && d.last_level != 0 {
+            return Err(format!("a multisampled texture with {} smaller ones", d.last_level));
+        }
+        if matches!(d.target, 1 | 6) {
+            d.height = 1;
         }
         let storage = if d.target == 0 && d.bind & BIND_STAGING != 0 {
             Storage::Guest

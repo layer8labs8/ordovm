@@ -194,10 +194,15 @@ pub fn present(
         surface.layer_stack.push_front(renderer.layers().to_vec());
         surface.background_color = background_color;
 
-        let damage = damage::group(
-            damage,
-            Rectangle::with_size(viewport.logical_size()),
-        );
+        let whole = Rectangle::with_size(viewport.logical_size());
+        let mut damage = damage::group(damage, whole);
+
+        // Everything is looked at once for each region: a terminal in which many letters have
+        // changed has thousands of them, on top of each other.
+        if damage.iter().map(Rectangle::area).sum::<f32>() >= whole.area() / 2.0
+        {
+            damage = vec![whole];
+        }
 
         let mut pixels = tiny_skia::PixmapMut::from_bytes(
             bytemuck::cast_slice_mut(&mut buffer),

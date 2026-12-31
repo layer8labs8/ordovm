@@ -186,6 +186,8 @@ struct App {
     /// Machines that go on from a file when they are started.
     suspended: HashSet<String>,
     notice: Option<String>,
+    /// Free MiB on the disk with the machines, while one of them runs.
+    disk_left: Option<u64>,
     /// What this computer still needs before it can run machines.
     ready: ready::Ready,
     /// When the lists of machines were read.
@@ -358,6 +360,7 @@ impl App {
             changes: Default::default(),
             suspended: HashSet::new(),
             notice: None,
+            disk_left: None,
             ready: ready::Ready::check(),
             loaded: Instant::now(),
             host_ram_mib: ordovm_vmm::host_memory::host_memory().map_or(8192, |m| m.total_mib),
@@ -920,6 +923,8 @@ impl App {
         if self.loaded.elapsed() >= Duration::from_secs(2) {
             self.loaded = Instant::now();
             self.reload();
+            let data = ordovm_vmm::paths::data_dir();
+            self.disk_left = (!self.hosts.is_empty()).then(|| ordovm_vmm::disk_space::free_mib(&data)).flatten();
         }
         // Finished device threads leave the map.
         let before = self.hosts.len();

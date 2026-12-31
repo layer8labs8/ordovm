@@ -75,6 +75,17 @@ impl ParcelWriter {
         self.data.resize(pad4(self.data.len()), 0);
     }
 
+    pub fn str8(&mut self, s: Option<&str>) {
+        let Some(s) = s else {
+            self.i32(-1);
+            return;
+        };
+        self.i32(s.len() as i32);
+        self.data.extend_from_slice(s.as_bytes());
+        self.data.push(0);
+        self.data.resize(pad4(self.data.len()), 0);
+    }
+
     /// A binder object owned by this process, identified by the non-zero `id`.
     pub fn local_binder(&mut self, id: u64, stability: i32) {
         self.objects.push(self.data.len() as u64);
@@ -110,6 +121,11 @@ impl<'a> ParcelReader<'a> {
         let bytes = self.data.get(self.pos..end).ok_or(ParcelError::Truncated)?;
         self.pos = pad4(end).min(self.data.len());
         Ok(bytes)
+    }
+
+    /// Everything that was not read yet.
+    pub fn rest(&self) -> &'a [u8] {
+        &self.data[self.pos..]
     }
 
     pub fn i32(&mut self) -> Result<i32, ParcelError> {
@@ -474,15 +490,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    impl ParcelWriter {
-        fn str8(&mut self, s: &str) {
-            self.i32(s.len() as i32);
-            self.data.extend_from_slice(s.as_bytes());
-            self.data.push(0);
-            self.data.resize(pad4(self.data.len()), 0);
-        }
-    }
-
     #[test]
     fn request_header_and_strings_match_the_wire_format() {
         let mut p = ParcelWriter::request("ab");
@@ -530,10 +537,10 @@ mod tests {
         p.i32(1); // one custom action
         p.i32(16908342);
         p.i32(1);
-        p.str8("Show");
+        p.str8(Some("Show"));
         p.i32(prop::VISIBLE_TO_USER | prop::CLICKABLE | prop::ENABLED);
         p.i32(if styled { 0 } else { 1 });
-        p.str8(text);
+        p.str8(Some(text));
         if styled {
             for v in [2, 0xff00, 0, 3, 33, 5, 0, 1, 33, 0] {
                 p.i32(v); // color span, strikethrough span, end
@@ -576,7 +583,7 @@ mod tests {
     fn unknown_spans_are_reported() {
         let mut p = ParcelWriter::default();
         p.i32(0);
-        p.str8("x");
+        p.str8(Some("x"));
         p.i32(17);
         assert!(matches!(
             ParcelReader::new(&p.data).char_sequence(),

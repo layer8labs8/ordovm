@@ -2,6 +2,33 @@
 
 What is new in every version of OrdoVM.
 
+## [0.1.3] - 2026-12-31
+
+### Added
+- Letters of every language can be typed into Android. Emoji come in with Ctrl+V and from AI agents. What was copied there before
+  stays copied.
+- The disk of another virtual machine (a plain `.img` with partitions) starts with the kernel of its own system. For disks of VMware,
+  VirtualBox and others, `vm import` says how to make a plain one of them.
+
+### Fixed
+- When the disk of the computer is full, a machine waits until there is room again, and the window says so. Before, the machine got errors.
+- Going back to a restore point that fails keeps the present state, and a damaged list of restore points deletes nothing.
+- Two machines cannot write to the same disk file at once. A copied machine folder uses its own disk.
+- `disk create` and `disk build-rootfs` no longer write over a file that is there already.
+- Several programs can add to one file in a shared folder without losing lines.
+- Stop no longer waits for a command that runs in the machine. Android writes everything to its disk also then. When the power had to be
+  cut, OrdoVM says so.
+- Uploads arrive complete also when the program closes its connection right after the last byte.
+- A command that prints without end no longer fills the memory of the machine. Its output is cut off with a note.
+- Programs in Linux that ask the graphics card for very large textures no longer hang.
+- Text in many colours no longer holds up the window.
+- The second click of a double click neither closes a window nor removes a restore point.
+- The clock of a new Linux is right also where Windows uses an old name of the time zone, like Calcutta or Kiev.
+- Linux is told the speed of the clock on processors that are not from Intel, too.
+
+### Changed
+- Stricter checks in many places. We recommend this update to everybody.
+
 ## [0.1.2] - 2026-12-30
 
 ### Fixed

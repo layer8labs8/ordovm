@@ -6,7 +6,7 @@
 
 use crate::virtio::gpu3d::{Accelerator, CAPSETS, Wake};
 use crate::virtio::mmio::{DeviceState, GpuResourceState, VirtioDevice};
-use crate::virtio::queue::VirtQueue;
+use crate::virtio::queue::{VIRTIO_F_INDIRECT_DESC, VirtQueue};
 use ordovm_mem::GuestMemory;
 use image::{ImageBuffer, ImageFormat, Rgba};
 use serde::{Deserialize, Serialize};
@@ -840,7 +840,9 @@ impl VirtioDevice for VirtioGpu {
     }
 
     fn features(&self) -> u64 {
-        if self.is_accelerated() { VIRTIO_GPU_F_VIRGL } else { 0 }
+        // The list of the pages of a large texture does not fit in the queue. Linux would wait for
+        // room in it forever.
+        VIRTIO_F_INDIRECT_DESC | if self.is_accelerated() { VIRTIO_GPU_F_VIRGL } else { 0 }
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
